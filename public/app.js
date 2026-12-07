@@ -1,34 +1,63 @@
 'use strict';
 
-// User interface - plain JavaScript. It uses the REST API for every action and
-// Server-Sent Events (GET /api/rooms/:id/events) for live updates of the open room.
-// Every message shows its trip through the system:
-//   XADD (POST -> 202, Redis Stream) -> consumer group -> PostgreSQL (stored)
+// User interface - plain JavaScript, no build step.
+// Every action uses the REST API; the open room receives live updates through
+// Server-Sent Events (GET /api/rooms/:id/events). The band at the top draws the
+// message pipeline and animates each message on its way:
+//   browser --POST 202--> Redis Stream --XREADGROUP--> consumer group --INSERT/XACK--> PostgreSQL --SSE--> browsers
+//                                                          \--> dead-letter stream (failed)
+
 const state = {
   users: [],
   rooms: [],
-  userId: null,
+  userId: null, // the user of THIS tab (sessionStorage), so two tabs can be two people
   room: null, // currently opened room (with members)
   events: null, // EventSource for the open room
   pollTimer: null,
-  statusTimer: null, // checks the status of this tab's queued messages
-  openSeq: 0, // increases on every click on a room; only the latest click is applied
+  openSeq: 0, // increases on every room click; only the latest click is applied
   roomToken: 0, // increases when another room is shown; late answers for an older room are ignored
-  sending: false, // a message is being sent
-  shownStreamIds: new Set(),
-  inflight: new Map(), // streamId -> { msg, startedAt } for messages this tab sent and is waiting for
+  sending: false,
+  recs: new Map(), // streamId -> { msg, status: 'stored'|'queued'|'failed', error, startedAt, ms }
+  order: [], // streamIds in display order
+  selected: null, // streamId shown in the inspector
+  unseenLog: 0,
 };
 
 const $ = (id) => document.getElementById(id);
+const SVG_NS = 'http://www.w3.org/2000/svg';
+const ICONS = {
+  check: '<path d="M3.5 8.5l3 3 6-7"/>',
+  clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
+  x: '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>',
+  copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5V3.5a1 1 0 0 1 1-1h6.5"/>',
+};
+const AVATAR_COLORS = ['#2f6fed', '#1f9d55', '#b97c0c', '#d64545', '#0e7490', '#6d4fc2', '#4a5266'];
 
+// ---------- small helpers ----------
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
-  if (text !== undefined) node.textContent = text;
+  if (text !== undefined && text !== null) node.textContent = text;
   return node;
 }
 
-// ---------- helpers ----------
+function icon(name) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 16 16');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.innerHTML = ICONS[name]; // constant markup defined above
+  return svg;
+}
+
+function avatar(user) {
+  const node = el('span', 'avatar');
+  if (!user) { node.textContent = '?'; return node; }
+  const words = String(user.displayName || user.username).trim().split(/\s+/);
+  node.textContent = words.slice(0, 2).map((w) => w[0]).join('').toLocaleUpperCase();
+  node.style.setProperty('--c', AVATAR_COLORS[user.id % AVATAR_COLORS.length]);
+  return node;
+}
+
 async function api(method, url, body) {
   const res = await fetch(url, {
     method,
@@ -51,31 +80,23 @@ function toast(text, type = 'info') {
   setTimeout(() => node.remove(), 5000);
 }
 
-function save(key, value) {
-  try { localStorage.setItem(key, value); } catch { /* storage not available */ }
-}
-function load(key) {
-  try { return localStorage.getItem(key); } catch { return null; }
-}
+const store = {
+  get(area, key) { try { return window[area].getItem(key); } catch { return null; } },
+  set(area, key, value) { try { window[area].setItem(key, value); } catch { /* storage not available */ } },
+};
 
 function formatTime(iso) {
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
-
-function clock() {
-  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+function formatClock(iso) {
+  return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
 
-function isMember() {
-  return Boolean(state.room && state.userId && state.room.members.some((m) => m.id === state.userId));
-}
+const userById = (id) => state.users.find((u) => u.id === id) || null;
+const me = () => userById(state.userId);
+const isMember = () => Boolean(state.room && state.userId && state.room.members.some((m) => m.id === state.userId));
 
-function userById(id) {
-  return state.users.find((u) => u.id === id) || null;
-}
-
-// ---------- event log (what this tab sent and received) ----------
-// parts: strings, or { b: 'text' } for an emphasised part (ids, names).
+// ---------- event log ----------
 function log(tag, parts) {
   const list = $('log');
   const idle = list.querySelector('.idle');
@@ -86,146 +107,278 @@ function log(tag, parts) {
   for (const part of [].concat(parts)) {
     txt.append(typeof part === 'string' ? document.createTextNode(part) : el('b', '', part.b));
   }
-  li.append(el('span', 't', clock()), el('span', 'tag', tag), txt);
+  li.append(el('span', 't', formatClock(new Date())), el('span', 'tag', tag), txt);
   list.appendChild(li);
-  while (list.children.length > 80) list.firstElementChild.remove();
+  while (list.children.length > 120) list.firstElementChild.remove();
   list.scrollTop = list.scrollHeight;
+  if ($('tab-log').getAttribute('aria-selected') !== 'true') {
+    state.unseenLog += 1;
+    $('log-count').textContent = `(${state.unseenLog})`;
+  }
 }
 
 function resetLog() {
-  $('log').replaceChildren(el('li', 'idle', 'Send a message to see XADD → consumer → PostgreSQL here.'));
+  $('log').replaceChildren(el('li', 'idle', 'Nothing yet. Send a message and its XADD, SSE and status events appear here.'));
 }
 
+// ---------- side panel tabs ----------
+function selectTab(name) {
+  const tabs = { inspect: [$('tab-inspect'), $('panel-inspect')], log: [$('tab-log'), $('panel-log')] };
+  for (const [key, [tab, panel]] of Object.entries(tabs)) {
+    const on = key === name;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+    panel.hidden = !on;
+  }
+  if (name === 'log') {
+    state.unseenLog = 0;
+    $('log-count').textContent = '';
+    $('log').scrollTop = $('log').scrollHeight;
+  }
+}
+$('tab-inspect').addEventListener('click', () => selectTab('inspect'));
+$('tab-log').addEventListener('click', () => selectTab('log'));
+document.querySelector('.side-tabs').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const next = $('tab-inspect').getAttribute('aria-selected') === 'true' ? 'log' : 'inspect';
+  selectTab(next);
+  $(next === 'log' ? 'tab-log' : 'tab-inspect').focus();
+});
 $('clear-log').addEventListener('click', resetLog);
 
-// ---------- health, live connection and stream monitor ----------
+// ---------- pipeline band ----------
+const NEXT_NODE = { post: 'stream', read: 'group', insert: 'pg', sse: 'clients', dead: 'dead' };
+
+function ping(nodeName, kind) {
+  const node = document.querySelector(`.pipeline [data-node="${nodeName}"]`);
+  if (!node) return;
+  const cls = kind === 'ok' ? 'ping-ok' : kind === 'bad' ? 'ping-bad' : 'ping';
+  node.classList.add(cls);
+  setTimeout(() => node.classList.remove(cls), 650);
+}
+
+// Sends a packet along the given edges one after another.
+function fire(edges, kind = '') {
+  edges.forEach((name, i) => {
+    setTimeout(() => {
+      const edge = document.querySelector(`.pipeline [data-edge="${name}"]`);
+      if (!edge) return;
+      const packet = el('span', `packet ${kind}`);
+      packet.addEventListener('animationend', () => {
+        packet.remove();
+        ping(NEXT_NODE[name], kind);
+      });
+      edge.appendChild(packet);
+    }, i * 420);
+  });
+}
+
+function setPipeline(key, value) {
+  document.querySelectorAll(`.pipeline [data-k="${key}"]`).forEach((node) => { node.textContent = value; });
+}
+
+function setSse(mode) {
+  const node = $('pl-sse');
+  node.className = `node-v ${mode}`;
+  node.textContent = mode === 'live' ? 'SSE connected' : mode === 'polling' ? 'polling every 4 s' : 'not connected';
+}
+
+function renderPipelineContext() {
+  const user = me();
+  $('pl-tab').textContent = user ? `@${user.username}` : 'this tab';
+  $('pl-room').textContent = state.room ? `#${state.room.name}` : '–';
+  let stored = 0;
+  state.recs.forEach((r) => { if (r.status === 'stored') stored += 1; });
+  $('pl-rows').textContent = state.room ? stored : '–';
+}
+
+async function refreshStreamInfo() {
+  try {
+    const info = await api('GET', '/api/stream/info');
+    const group = info.consumerGroup;
+    setPipeline('stream', info.stream);
+    setPipeline('length', info.length);
+    setPipeline('group', group ? group.name : 'no group');
+    setPipeline('pending', group ? group.pending : '–');
+    setPipeline('consumers', group ? group.consumers : '–');
+    setPipeline('dead', info.deadLetter.length);
+    document.querySelector('[data-node="group"]').classList.toggle('warn', Boolean(group && group.pending > 0));
+    document.querySelector('[data-node="dead"]').classList.toggle('bad', info.deadLetter.length > 0);
+  } catch {
+    ['length', 'pending', 'consumers', 'dead'].forEach((k) => setPipeline(k, '–'));
+  }
+}
+
 async function refreshHealth() {
   let services = { api: 'down', database: 'down', redis: 'down' };
   try {
     const res = await fetch('/api/health');
     services = (await res.json()).services;
   } catch { /* API unreachable */ }
-  document.querySelectorAll('#health .svc[data-service]').forEach((item) => {
-    item.className = `svc ${services[item.dataset.service] === 'up' ? 'up' : 'down'}`;
+  document.querySelectorAll('#health li').forEach((li) => {
+    li.className = services[li.dataset.service] === 'up' ? 'up' : 'down';
   });
 }
 
-function setSse(mode) {
-  const item = $('sse-state');
-  item.dataset.state = mode;
-  item.querySelector('span').textContent = mode === 'polling' ? 'sse · polling' : 'sse';
-}
-
-async function refreshStreamInfo() {
-  const set = (k, v) => { document.querySelector(`.monitor [data-k="${k}"]`).textContent = v; };
-  try {
-    const info = await api('GET', '/api/stream/info');
-    const group = info.consumerGroup;
-    $('stream-name').textContent = info.stream;
-    set('length', info.length);
-    set('pending', group ? group.pending : '–');
-    set('dead', info.deadLetter.length);
-    set('consumers', group ? group.consumers : '–');
-    set('group', group ? group.name : '–');
-    set('last', group ? group.lastDeliveredId : '–');
-    document.querySelector('[data-metric="pending"]').classList.toggle('hot', Boolean(group && group.pending > 0));
-    document.querySelector('[data-metric="dead"]').classList.toggle('hot', info.deadLetter.length > 0);
-  } catch {
-    document.querySelectorAll('.monitor [data-k]').forEach((dd) => { dd.textContent = '–'; });
-  }
-}
-
-// ---------- users ----------
+// ---------- identity (per tab) ----------
 async function loadUsers() {
   state.users = await api('GET', '/api/users');
-  const select = $('user-select');
-  select.length = 1;
-  for (const u of state.users) {
-    const opt = el('option', '', `${u.displayName} (@${u.username})`);
-    opt.value = u.id;
-    select.appendChild(opt);
-  }
-  const saved = Number(load('chat.userId'));
-  if (saved && state.users.some((u) => u.id === saved)) {
-    select.value = String(saved);
-    state.userId = saved;
-  }
 }
 
-$('user-select').addEventListener('change', (e) => {
-  state.userId = Number(e.target.value) || null;
-  save('chat.userId', state.userId || '');
-  renderRoomHeader();
-  renderMessagesOwnership();
-});
+function renderMe() {
+  const user = me();
+  const badge = avatar(user);
+  badge.id = 'me-avatar';
+  badge.setAttribute('aria-hidden', 'true');
+  $('me-avatar').replaceWith(badge);
+  $('me-name').textContent = user ? user.displayName : 'choose user';
+  $('me-btn').setAttribute('aria-label', user ? `This tab chats as ${user.displayName}. Change user` : 'Choose who chats in this tab');
+}
 
-$('register-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  try {
-    const user = await api('POST', '/api/users', {
-      username: $('reg-username').value,
-      displayName: $('reg-display').value,
-    });
-    await loadUsers();
-    $('user-select').value = String(user.id);
-    $('user-select').dispatchEvent(new Event('change'));
-    e.target.reset();
-    $('register').open = false;
-    log('info', ['user created ', { b: `@${user.username}` }]);
-    toast(`Welcome, ${user.displayName}!`, 'success');
-  } catch (err) {
-    toast(err.message, 'error');
-  }
-});
+function setIdentity(userId) {
+  state.userId = userId;
+  store.set('sessionStorage', 'chat.tabUser', userId || '');
+  if (userId) store.set('localStorage', 'chat.lastUser', userId);
+  renderMe();
+  renderRoomBar();
+  renderFeed();
+  renderInspector();
+  renderPipelineContext();
+}
 
-// ---------- rooms ----------
-async function loadRooms() {
-  state.rooms = await api('GET', '/api/rooms');
-  const list = $('room-list');
+function renderWhoList() {
+  const list = $('who-list');
   list.replaceChildren();
-  $('room-count').textContent = state.rooms.length || '';
-  if (!state.rooms.length) list.appendChild(el('li', 'none', 'No rooms yet'));
-  for (const room of state.rooms) {
+  const last = Number(store.get('localStorage', 'chat.lastUser'));
+  for (const user of state.users) {
     const li = el('li');
-    li.dataset.id = room.id;
-    if (state.room && state.room.id === room.id) li.classList.add('active');
-    const name = el('span', 'room-name');
-    name.append(el('span', 'hash', '#'), document.createTextNode(room.name));
-    const count = el('span', 'count', String(room.memberCount));
-    count.title = `${room.memberCount} member${room.memberCount === 1 ? '' : 's'}`;
-    li.append(name, count);
-    li.addEventListener('click', () => openRoom(room.id));
+    const pick = el('button', 'who-pick');
+    pick.type = 'button';
+    if (user.id === state.userId) pick.setAttribute('aria-current', 'true');
+    pick.append(avatar(user), el('span', '', user.displayName), el('span', 'h', user.id === last && user.id !== state.userId ? `@${user.username} · last used` : `@${user.username}`));
+    pick.addEventListener('click', () => {
+      setIdentity(user.id);
+      $('who-dialog').close();
+      log('info', ['this tab is now ', { b: `@${user.username}` }]);
+    });
+    const tab = el('a', 'who-tab', 'new tab');
+    tab.href = `/?as=${encodeURIComponent(user.username)}`;
+    tab.target = '_blank';
+    tab.rel = 'noopener';
+    tab.setAttribute('aria-label', `Open a new tab as ${user.displayName}`);
+    li.append(pick, tab);
     list.appendChild(li);
   }
 }
 
-$('refresh-rooms').addEventListener('click', () => loadRooms().catch((err) => toast(err.message, 'error')));
-$('refresh-stream').addEventListener('click', refreshStreamInfo);
+function openWho() {
+  renderWhoList();
+  $('register-error').hidden = true;
+  if (!$('who-dialog').open) $('who-dialog').showModal();
+}
+$('me-btn').addEventListener('click', openWho);
+
+$('register-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const error = $('register-error');
+  try {
+    const user = await api('POST', '/api/users', {
+      username: $('reg-username').value.trim(),
+      displayName: $('reg-display').value.trim(),
+    });
+    await loadUsers();
+    e.target.reset();
+    error.hidden = true;
+    setIdentity(user.id);
+    $('who-dialog').close();
+    log('info', ['user created ', { b: `@${user.username}` }]);
+    toast(`Welcome, ${user.displayName}!`, 'success');
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+  }
+});
+
+// Identity of this tab: ?as=username link, then this tab's earlier choice.
+function resolveIdentity() {
+  const asName = new URLSearchParams(location.search).get('as');
+  const fromLink = asName && state.users.find((u) => u.username === asName);
+  const saved = Number(store.get('sessionStorage', 'chat.tabUser'));
+  const id = fromLink ? fromLink.id : saved && userById(saved) ? saved : null;
+  if (id) setIdentity(id);
+  else openWho();
+}
+
+// ---------- rooms ----------
+async function loadRooms() {
+  state.rooms = await api('GET', '/api/rooms');
+  const tabs = $('room-tabs');
+  tabs.replaceChildren();
+  for (const room of state.rooms) {
+    const tab = el('button', 'room-tab');
+    tab.type = 'button';
+    tab.setAttribute('role', 'tab');
+    tab.dataset.id = room.id;
+    const on = Boolean(state.room && state.room.id === room.id);
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on || (!state.room && room === state.rooms[0]) ? 0 : -1;
+    const n = el('span', 'n', String(room.memberCount));
+    n.title = `${room.memberCount} member${room.memberCount === 1 ? '' : 's'}`;
+    tab.append(el('span', 'hash', '#'), document.createTextNode(room.name), n);
+    tab.addEventListener('click', () => openRoom(room.id));
+    tabs.appendChild(tab);
+  }
+}
+
+$('room-tabs').addEventListener('keydown', (e) => {
+  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+  const tabs = [...$('room-tabs').children];
+  const i = tabs.indexOf(document.activeElement);
+  if (i < 0) return;
+  const next = tabs[(i + (e.key === 'ArrowRight' ? 1 : tabs.length - 1)) % tabs.length];
+  next.focus();
+  next.click();
+});
+
+function markActiveTab() {
+  document.querySelectorAll('.room-tab').forEach((tab) => {
+    const on = Boolean(state.room) && Number(tab.dataset.id) === state.room.id;
+    tab.setAttribute('aria-selected', String(on));
+    tab.tabIndex = on ? 0 : -1;
+  });
+}
+
+$('new-room-btn').addEventListener('click', () => {
+  if (!state.userId) { toast('Choose who you are first', 'error'); openWho(); return; }
+  $('room-error').hidden = true;
+  $('room-dialog').showModal();
+});
 
 $('room-form').addEventListener('submit', async (e) => {
   e.preventDefault();
-  if (!state.userId) return toast('Select a user first', 'error');
+  const error = $('room-error');
   try {
     const room = await api('POST', '/api/rooms', {
-      name: $('room-name').value,
-      description: $('room-desc').value,
+      name: $('room-name').value.trim(),
+      description: $('room-desc-input').value.trim(),
       createdBy: state.userId,
     });
     e.target.reset();
+    error.hidden = true;
+    $('room-dialog').close();
     await loadRooms();
     await openRoom(room.id);
     log('info', ['room created ', { b: `#${room.name}` }]);
     toast(`Room #${room.name} created`, 'success');
   } catch (err) {
-    toast(err.message, 'error');
+    error.textContent = err.message;
+    error.hidden = false;
   }
 });
 
 // Opening a room loads its details and history and subscribes to its live events.
-// If the user clicks another room while the answers are still on their way, only
-// the latest click is applied, so rooms never mix. The current room (and its live
-// connection) is replaced only when the new room has loaded; if loading fails,
-// the current room stays as it is and keeps receiving live updates.
+// Only the latest click is applied, so rooms never mix. The current room (and its
+// live connection) is replaced only when the new room has loaded.
 async function openRoom(roomId) {
   const seq = ++state.openSeq;
   let room;
@@ -242,44 +395,61 @@ async function openRoom(roomId) {
   if (seq !== state.openSeq) return; // another room was clicked in the meantime
   const token = ++state.roomToken;
   state.room = room;
-  document.querySelectorAll('#room-list li').forEach((li) => li.classList.toggle('active', Number(li.dataset.id) === roomId));
-  renderRoomHeader();
-  renderMessages(messages);
+  state.selected = null;
+  store.set('sessionStorage', 'chat.room', room.id);
+  markActiveTab();
+  setRecords(messages);
+  renderRoomBar();
+  renderFeed();
+  renderInspector();
+  renderPipelineContext();
   subscribe(roomId, token); // closes the previous room's connection
 }
 
-function renderRoomHeader() {
+function renderRoomBar() {
   const room = state.room;
   const title = $('room-title');
   title.replaceChildren();
   if (room) title.append(el('span', 'hash', '#'), document.createTextNode(room.name));
-  else title.textContent = 'Select a room';
-  $('room-desc-text').textContent = room ? room.description || 'No description' : 'Choose a user and a room on the left.';
-  $('members').textContent = room
-    ? `${room.members.length} member${room.members.length === 1 ? '' : 's'} · ${room.members.map((m) => m.displayName).join(', ')}`
+  else title.textContent = 'No room selected';
+  $('room-desc').textContent = room ? room.description || 'No description' : 'Pick a room from the tabs above.';
+
+  const avatars = $('room-avatars');
+  avatars.replaceChildren();
+  if (room) room.members.slice(0, 5).forEach((m) => avatars.appendChild(avatar(m)));
+  $('room-members').textContent = room
+    ? `${room.members.length} member${room.members.length === 1 ? '' : 's'}`
     : '';
+  $('room-members').title = room ? room.members.map((m) => m.displayName).join(', ') : '';
+
   const member = isMember();
-  $('join-btn').hidden = !room || !state.userId || member;
-  $('leave-btn').hidden = !room || !member;
-  $('message-input').disabled = !member;
-  $('send-btn').disabled = !member;
-  $('message-input').placeholder = member
-    ? `Message #${room.name}`
-    : state.userId ? 'Join the room to write messages' : 'Select a user first';
+  $('leave-btn').hidden = !member;
+  $('composer').hidden = !member;
+  $('composer-hint').hidden = !member;
+  $('join-bar').hidden = !room || member;
+  if (room && !member) {
+    const user = me();
+    $('join-text').textContent = user
+      ? `You are reading #${room.name} as ${user.displayName}. Join to write here.`
+      : `Choose who you are in this tab to write in #${room.name}.`;
+    $('join-btn').textContent = user ? `Join #${room.name}` : 'Choose user';
+  }
+  if (member) $('message-input').placeholder = `Message #${room.name}`;
 }
 
 $('join-btn').addEventListener('click', async () => {
+  if (!state.userId) return openWho();
   try {
     const roomId = state.room.id;
     const token = state.roomToken;
     await api('POST', `/api/rooms/${roomId}/members`, { userId: state.userId });
     const room = await api('GET', `/api/rooms/${roomId}`);
-    loadRooms();
+    loadRooms().then(markActiveTab);
     if (token !== state.roomToken) return; // the user opened another room meanwhile
     state.room = room;
-    renderRoomHeader();
+    renderRoomBar();
+    $('message-input').focus();
     log('info', ['joined ', { b: `#${room.name}` }]);
-    toast(`You joined #${state.room.name}`, 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -291,149 +461,253 @@ $('leave-btn').addEventListener('click', async () => {
     const token = state.roomToken;
     await api('DELETE', `/api/rooms/${roomId}/members/${state.userId}`);
     const room = await api('GET', `/api/rooms/${roomId}`);
-    loadRooms();
-    if (token !== state.roomToken) return; // the user opened another room meanwhile
+    loadRooms().then(markActiveTab);
+    if (token !== state.roomToken) return;
     state.room = room;
-    renderRoomHeader();
+    renderRoomBar();
     log('info', ['left ', { b: `#${room.name}` }]);
-    toast('You left the room');
+    toast(`You left #${room.name}`);
   } catch (err) {
     toast(err.message, 'error');
   }
 });
 
-// ---------- messages ----------
-// The trace line under a message.
-//   queued : XADD done, waiting for the consumer group
-//   stored : all steps done (full trace for this tab's own messages, short form for history)
-//   failed : the entry ended in the dead-letter stream
-function traceElement(msg, { queued, failed, full, ms }) {
-  const trace = el('div', 'trace');
-  trace.setAttribute('aria-label', failed ? 'not stored' : queued ? 'queued in Redis Stream' : 'stored');
-
-  if (!queued && !failed && !full) {
-    trace.classList.add('compact');
-    trace.append(el('span', 'step done', 'stored'), el('span', 'sid', msg.streamId));
-    return trace;
+// ---------- messages (records + feed) ----------
+function setRecords(messages) {
+  state.recs = new Map();
+  state.order = [];
+  for (const msg of messages) {
+    state.recs.set(msg.streamId, { msg, status: 'stored' });
+    state.order.push(msg.streamId);
   }
-
-  const consumer = failed ? 'fail' : queued ? 'active' : 'done';
-  const pg = failed ? 'fail' : queued ? '' : 'done';
-  trace.append(
-    el('span', 'step done', 'XADD'),
-    el('span', 'wire done'),
-    el('span', `step ${consumer}`, failed ? 'consumer ✕' : 'consumer group'),
-    el('span', `wire ${pg === 'done' ? 'done' : ''}`),
-    el('span', `step ${pg}`, failed ? 'dead-letter' : 'PostgreSQL'),
-    el('span', 'sid', msg.streamId)
-  );
-  if (ms !== undefined) trace.append(el('span', 'ms', `${ms} ms`));
-  if (failed) trace.append(el('span', 'reason', failed));
-  return trace;
 }
 
-function messageElement(msg, { queued = false, failed = null, full = false, ms } = {}) {
-  const li = el('li', 'msg');
-  li.dataset.streamId = msg.streamId;
-  li.dataset.userId = msg.userId;
-  if (msg.userId === state.userId) li.classList.add('mine');
-  if (queued) li.classList.add('queued');
-  if (failed) li.classList.add('failed');
+function addRecord(rec) {
+  state.recs.set(rec.msg.streamId, rec);
+  state.order.push(rec.msg.streamId);
+  const feed = $('feed');
+  const empty = feed.querySelector('.feed-empty');
+  if (empty) empty.remove();
+  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+  feed.appendChild(rowElement(rec, previousRecord(rec.msg.streamId)));
+  if (nearBottom || rec.msg.userId === state.userId) feed.scrollTop = feed.scrollHeight;
+  renderPipelineContext();
+}
 
+function previousRecord(streamId) {
+  const i = state.order.indexOf(streamId);
+  return i > 0 ? state.recs.get(state.order[i - 1]) : null;
+}
+
+function rowElement(rec, prev) {
+  const { msg } = rec;
   const author = msg.author || userById(msg.userId);
-  const time = el('time', '', formatTime(msg.sentAt || msg.createdAt));
-  time.dateTime = msg.sentAt || msg.createdAt;
+  const li = el('li', `m ${rec.status}`);
+  li.dataset.sid = msg.streamId;
+  li.tabIndex = 0;
+  const sameAuthor = prev && prev.msg.userId === msg.userId
+    && new Date(msg.sentAt || msg.createdAt) - new Date(prev.msg.sentAt || prev.msg.createdAt) < 5 * 60 * 1000;
+  if (sameAuthor) li.classList.add('cont');
+  if (msg.userId === state.userId) li.classList.add('mine');
+  if (state.selected === msg.streamId) li.classList.add('selected');
 
-  const head = el('div', 'msg-head');
-  head.append(el('span', 'author', author ? author.displayName : 'You'));
-  if (author && author.username) head.append(el('span', 'handle', `@${author.username}`));
+  const head = el('div', 'm-head');
+  head.append(el('span', 'm-author', author ? author.displayName : `User ${msg.userId}`));
+  if (author) head.append(el('span', 'm-handle', `@${author.username}`));
+  if (msg.userId === state.userId) head.append(el('span', 'm-you', 'you'));
 
-  li.append(time, head, el('div', 'body', msg.content), traceElement(msg, { queued, failed, full, ms }));
+  const side = el('div', 'm-side');
+  const label = rec.status === 'stored' ? 'stored in PostgreSQL' : rec.status === 'queued' ? 'queued in the Redis Stream' : 'not stored (dead-letter)';
+  side.title = label;
+  side.append(el('span', '', formatTime(msg.sentAt || msg.createdAt)), icon(rec.status === 'stored' ? 'check' : rec.status === 'queued' ? 'clock' : 'x'));
+  li.setAttribute('aria-label', `${author ? author.displayName : 'User'}: ${msg.content} (${label})`);
+
+  li.append(avatar(author), head, el('div', 'm-body', msg.content), side);
+  if (rec.status === 'failed') li.append(el('div', 'm-note', `not stored · ${rec.error || 'processing failed'}`));
   return li;
 }
 
-function renderMessagesOwnership() {
-  document.querySelectorAll('.msg').forEach((li) => li.classList.toggle('mine', Number(li.dataset.userId) === state.userId));
-}
-
-function scrollToBottom() {
-  const list = $('messages');
-  list.scrollTop = list.scrollHeight;
-}
-
-function removeEmpty() {
-  const empty = document.querySelector('#messages .empty');
-  if (empty) empty.remove();
-}
-
-function renderMessages(messages) {
-  const list = $('messages');
-  list.replaceChildren();
-  state.shownStreamIds.clear();
-  if (!messages.length) {
-    const empty = el('li', 'empty');
-    empty.append('No messages yet. The first one goes through ', el('code', '', 'XADD'), ' like every other.');
-    list.appendChild(empty);
+function renderFeed() {
+  const feed = $('feed');
+  feed.replaceChildren();
+  if (!state.room) return;
+  if (!state.order.length) {
+    const empty = el('li', 'feed-empty');
+    empty.append(el('strong', '', `#${state.room.name} is quiet`), 'The first message will travel the whole pipeline above.');
+    feed.appendChild(empty);
+    return;
   }
-  for (const msg of messages) {
-    list.appendChild(messageElement(msg));
-    state.shownStreamIds.add(msg.streamId);
+  let prev = null;
+  for (const sid of state.order) {
+    const rec = state.recs.get(sid);
+    feed.appendChild(rowElement(rec, prev));
+    prev = rec;
   }
-  scrollToBottom();
+  feed.scrollTop = feed.scrollHeight;
 }
 
-// Adds a stored message, or turns the matching "queued" message into "stored".
-// source: 'sse' (pushed by the server), 'poll' (status check / gap fill) or 'sync'.
+function updateRow(streamId, { arrived = false } = {}) {
+  const old = document.querySelector(`.m[data-sid="${streamId}"]`);
+  const rec = state.recs.get(streamId);
+  if (!old || !rec) return;
+  const node = rowElement(rec, previousRecord(streamId));
+  if (arrived) node.classList.add('arrived');
+  old.replaceWith(node);
+  renderPipelineContext();
+  if (state.selected === streamId) renderInspector();
+}
+
+function selectMessage(streamId) {
+  state.selected = state.selected === streamId ? null : streamId;
+  document.querySelectorAll('.m').forEach((li) => li.classList.toggle('selected', li.dataset.sid === state.selected));
+  renderInspector();
+  selectTab('inspect');
+}
+
+$('feed').addEventListener('click', (e) => {
+  const row = e.target.closest('.m');
+  if (row) selectMessage(row.dataset.sid);
+});
+$('feed').addEventListener('keydown', (e) => {
+  const row = e.target.closest('.m');
+  if (row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selectMessage(row.dataset.sid); }
+});
+
+// Adds a stored message, or turns this tab's "queued" message into "stored".
+// source: 'sse' (pushed by the server), 'poll' (status check / gap fill) or 'sync' (silent).
 function showStoredMessage(msg, source = 'sync') {
   if (!state.room || msg.roomId !== state.room.id) return;
-  const existing = document.querySelector(`.msg[data-stream-id="${msg.streamId}"]`);
-  const flight = state.inflight.get(msg.streamId);
-  let added = false;
-
-  if (existing) {
-    if (existing.classList.contains('queued')) {
-      const ms = flight ? Math.round(performance.now() - flight.startedAt) : undefined;
-      const node = messageElement(msg, { full: true, ms });
-      node.classList.add('arrived');
-      existing.replaceWith(node);
-      added = true;
-    }
-  } else if (!state.shownStreamIds.has(msg.streamId)) {
-    removeEmpty();
-    const node = messageElement(msg);
-    if (source !== 'sync') node.classList.add('arrived');
-    $('messages').appendChild(node);
-    added = true;
+  const rec = state.recs.get(msg.streamId);
+  const who = msg.author ? `@${msg.author.username}` : `user ${msg.userId}`;
+  if (rec) {
+    if (rec.status === 'stored') return;
+    rec.msg = { ...rec.msg, ...msg };
+    rec.status = 'stored';
+    if (rec.startedAt) rec.ms = Math.round(performance.now() - rec.startedAt);
+    updateRow(msg.streamId, { arrived: true });
+  } else {
+    addRecord({ msg, status: 'stored' });
+    if (source === 'sync') return;
+    const row = document.querySelector(`.m[data-sid="${msg.streamId}"]`);
+    if (row) row.classList.add('arrived');
   }
-  state.inflight.delete(msg.streamId);
-  state.shownStreamIds.add(msg.streamId);
-
-  if (added && source !== 'sync') {
-    const who = msg.author ? `@${msg.author.username}` : `user ${msg.userId}`;
-    log(source, ['stored ', { b: msg.streamId }, ` · ${who}`]);
-  }
-  if (added) scrollToBottom();
+  fire(['read', 'insert', 'sse'], 'ok');
+  log(source === 'sync' ? 'sse' : source, ['stored ', { b: msg.streamId }, ` · ${who}`]);
 }
 
 // Marks a queued message as failed (the entry ended in the dead-letter stream).
 function showFailedMessage(streamId, reason) {
-  const existing = document.querySelector(`.msg[data-stream-id="${streamId}"]`);
-  if (!existing || !existing.classList.contains('queued')) return;
-  const flight = state.inflight.get(streamId);
-  const msg = flight ? flight.msg : {
-    streamId,
-    userId: Number(existing.dataset.userId),
-    content: existing.querySelector('.body').textContent,
-    sentAt: new Date().toISOString(),
-  };
-  existing.replaceWith(messageElement(msg, { failed: reason || 'processing failed' }));
-  state.inflight.delete(streamId);
-  log('fail', ['dead-letter ', { b: streamId }, ` · ${reason || 'processing failed'}`]);
+  const rec = state.recs.get(streamId);
+  if (!rec || rec.status !== 'queued') return;
+  rec.status = 'failed';
+  rec.error = reason || 'processing failed';
+  updateRow(streamId);
+  fire(['read', 'dead'], 'bad');
+  log('fail', ['dead-letter ', { b: streamId }, ` · ${rec.error}`]);
   refreshStreamInfo();
 }
 
-// Reads the latest stored messages and adds the ones that are not shown yet
-// (used after (re)connecting and while polling, so no stored message is skipped).
+// ---------- inspector ----------
+function step(status, title, detail, time) {
+  const li = el('li', `step ${status}`);
+  const dot = el('span', 'step-dot');
+  if (status === 'done') dot.appendChild(icon('check'));
+  if (status === 'fail') dot.appendChild(icon('x'));
+  li.append(dot, el('span', 'step-title', title), el('span', 'step-time', time || ''));
+  if (detail) li.append(el('span', 'step-detail', detail));
+  return li;
+}
+
+function renderInspector() {
+  const panel = $('panel-inspect');
+  panel.replaceChildren();
+  const rec = state.selected && state.recs.get(state.selected);
+  if (!rec) {
+    const empty = el('div', 'insp-empty');
+    const list = el('ol');
+    ['POST /api/rooms/:id/messages → 202', 'XADD to the Redis Stream', 'consumer group reads the entry', 'INSERT into PostgreSQL, XACK', 'SSE pushes it to every open tab']
+      .forEach((t) => list.appendChild(el('li', '', t)));
+    empty.append(el('strong', '', 'Select a message'), 'Click any message to follow its trip through the system and check it with the API.', list);
+    panel.appendChild(empty);
+    return;
+  }
+
+  const { msg, status } = rec;
+  const author = msg.author || userById(msg.userId);
+  const room = state.room;
+
+  const head = el('div', 'insp-head');
+  const pill = el('span', `pill ${status}`, status === 'stored' ? 'stored' : status === 'queued' ? 'queued' : 'dead-letter');
+  const sid = el('span', 'sid', msg.streamId);
+  const copy = el('button', 'icon-btn');
+  copy.type = 'button';
+  copy.setAttribute('aria-label', 'Copy streamId');
+  copy.title = 'Copy streamId';
+  copy.appendChild(icon('copy'));
+  copy.addEventListener('click', () => {
+    navigator.clipboard.writeText(msg.streamId).then(() => toast('streamId copied', 'success'), () => toast('Could not copy', 'error'));
+  });
+  sid.appendChild(copy);
+  head.append(pill, sid);
+
+  const quote = el('div', 'insp-msg', msg.content);
+  const meta = el('p', 'insp-meta', `${author ? author.displayName : `User ${msg.userId}`} · #${room ? room.name : msg.roomId} · ${new Date(msg.sentAt || msg.createdAt).toLocaleString()}`);
+
+  const steps = el('ol', 'steps');
+  const sent = formatClock(msg.sentAt || msg.createdAt);
+  const stored = status === 'stored';
+  steps.append(
+    step('done', `POST /api/rooms/${msg.roomId}/messages`, '202 Accepted, the API does not wait for the database', sent),
+    step('done', 'XADD chat:messages', `entry ${msg.streamId}`),
+    status === 'queued'
+      ? step('active', 'consumer group', 'waiting to be read by a consumer')
+      : status === 'failed'
+        ? step('fail', 'consumer group', `moved to the dead-letter stream · ${rec.error}`)
+        : step('done', 'consumer group', 'entry read and processed'),
+    step(stored ? 'done' : 'todo', 'INSERT INTO messages · XACK', stored && msg.id ? `row #${msg.id}` : stored ? 'row written' : null,
+      stored && msg.createdAt ? formatClock(msg.createdAt) : ''),
+    step(stored ? 'done' : 'todo', 'SSE event "message"', stored ? `pushed to every tab in #${room ? room.name : msg.roomId}` : null)
+  );
+
+  panel.append(head, quote, meta, steps);
+  if (rec.ms !== undefined) {
+    const latency = el('p', 'latency');
+    latency.append('This tab saw it stored ', el('b', '', `${rec.ms} ms`), ' after sending.');
+    panel.appendChild(latency);
+  }
+
+  const verify = el('div', 'verify');
+  const btn = el('button', '');
+  btn.type = 'button';
+  btn.append('Verify with ', el('code', '', 'GET /api/messages/:streamId'));
+  const out = el('pre');
+  out.hidden = true;
+  btn.addEventListener('click', () => verifyMessage(msg.streamId, out, btn));
+  verify.append(btn, out);
+  panel.appendChild(verify);
+}
+
+async function verifyMessage(streamId, out, btn) {
+  btn.disabled = true;
+  try {
+    const res = await fetch(`/api/messages/${streamId}`);
+    const json = await res.json().catch(() => ({}));
+    const body = json.data || json.error || {};
+    out.replaceChildren(
+      el('span', `http${res.status === 200 ? '' : ' bad'}`, `GET /api/messages/${streamId}\nHTTP ${res.status}\n\n`),
+      document.createTextNode(JSON.stringify(body, null, 2))
+    );
+    out.hidden = false;
+    log('api', [`GET /api/messages/`, { b: streamId }, ` → ${res.status} ${body.status || ''}`]);
+    if (res.status === 200 && body.status === 'stored') showStoredMessage(body.message, 'poll');
+  } catch (err) {
+    toast(err.message, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ---------- live updates ----------
 async function syncLatest(roomId, token, source = 'sync') {
   const latest = await api('GET', `/api/rooms/${roomId}/messages?limit=100`).catch(() => []);
   if (token !== state.roomToken) return;
@@ -448,9 +722,9 @@ function closeSubscription() {
   setSse('idle');
 }
 
-// Server-Sent Events: the server pushes every message as soon as the Redis Stream
-// consumer has stored it. "ready" arrives on every (re)connection; then the latest
-// history is read again to fill any gap. If SSE fails we fall back to polling.
+// Server-Sent Events: the server pushes every message as soon as the consumer has
+// stored it. "ready" arrives on every (re)connection; then the latest history is
+// read again to fill any gap. If SSE fails we fall back to polling.
 function subscribe(roomId, token) {
   closeSubscription();
   const roomName = state.room ? state.room.name : roomId;
@@ -469,7 +743,7 @@ function subscribe(roomId, token) {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
     setSse('live');
-    log('sse', ['connected · ', { b: `#${roomName}` }]);
+    log('sse', ['connected to ', { b: `#${roomName}` }]);
     syncLatest(roomId, token);
   });
   events.onerror = () => {
@@ -481,34 +755,42 @@ function subscribe(roomId, token) {
 }
 
 // Safety net for this tab's own queued messages: asks GET /api/messages/:streamId
-// until the message is stored or has failed, so a message never stays "queued".
+// until the message is stored or has failed, so nothing stays "queued" forever.
 async function checkQueuedMessages() {
-  const queued = document.querySelectorAll('.msg.queued');
-  for (const li of queued) {
+  for (const [streamId, rec] of state.recs) {
+    if (rec.status !== 'queued') continue;
     try {
-      const res = await fetch(`/api/messages/${li.dataset.streamId}`);
+      const res = await fetch(`/api/messages/${streamId}`);
       const json = await res.json().catch(() => ({}));
       if (res.status === 200 && json.data.status === 'stored') showStoredMessage(json.data.message, 'poll');
-      else if (res.status === 200 && json.data.status === 'failed') showFailedMessage(li.dataset.streamId, json.data.error);
-      else if (res.status === 404) showFailedMessage(li.dataset.streamId, 'message not found');
+      else if (res.status === 200 && json.data.status === 'failed') showFailedMessage(streamId, json.data.error);
+      else if (res.status === 404) showFailedMessage(streamId, 'message not found');
     } catch { /* network problem: try again on the next tick */ }
   }
 }
 
-$('message-input').addEventListener('input', (e) => {
-  $('char-count').textContent = `${e.target.value.length} / 1000`;
-});
+// ---------- composer ----------
+const input = $('message-input');
 
-$('message-input').addEventListener('keydown', (e) => {
+function resizeInput() {
+  input.style.height = 'auto';
+  input.style.height = `${Math.min(input.scrollHeight, 160)}px`;
+  const len = input.value.length;
+  const count = $('char-count');
+  count.textContent = len > 800 ? `${len} / 1000` : '';
+  count.classList.toggle('limit', len >= 1000);
+}
+input.addEventListener('input', resizeInput);
+input.addEventListener('keydown', (e) => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    $('message-form').requestSubmit();
+    $('composer').requestSubmit();
   }
 });
 
-$('message-form').addEventListener('submit', async (e) => {
+$('composer').addEventListener('submit', async (e) => {
   e.preventDefault();
-  const content = $('message-input').value;
+  const content = input.value;
   if (!content.trim()) return toast('Message cannot be empty', 'error');
   if (state.sending) return; // Enter pressed twice: send the message only once
   state.sending = true;
@@ -516,22 +798,18 @@ $('message-form').addEventListener('submit', async (e) => {
   const startedAt = performance.now();
   try {
     const queued = await api('POST', `/api/rooms/${roomId}/messages`, { userId: state.userId, content });
+    fire(['post']);
     log('xadd', ['202 Accepted · ', { b: queued.streamId }]);
-    // Show the message right away as "queued"; SSE replaces it once it is stored.
-    // If the user switched rooms meanwhile, the message belongs to the other room.
-    if (state.room && state.room.id === roomId && !state.shownStreamIds.has(queued.streamId)) {
-      state.inflight.set(queued.streamId, { msg: queued, startedAt });
-      removeEmpty();
-      $('messages').appendChild(messageElement(queued, { queued: true }));
-      scrollToBottom();
+    // Show the message right away as "queued"; SSE turns it into "stored".
+    if (state.room && state.room.id === roomId && !state.recs.has(queued.streamId)) {
+      addRecord({ msg: queued, status: 'queued', startedAt });
     }
-    // Clear the input only if it still holds the text that was sent in the same room;
-    // a new text typed while the request was on its way is kept.
-    if (state.room && state.room.id === roomId && $('message-input').value === content) {
-      $('message-input').value = '';
-      $('char-count').textContent = '0 / 1000';
+    // Clear the input only if it still holds the text that was sent in the same room.
+    if (state.room && state.room.id === roomId && input.value === content) {
+      input.value = '';
+      resizeInput();
     }
-    setTimeout(refreshStreamInfo, 800);
+    setTimeout(refreshStreamInfo, 600);
   } catch (err) {
     toast(err.message, 'error');
   } finally {
@@ -542,15 +820,21 @@ $('message-form').addEventListener('submit', async (e) => {
 // ---------- start ----------
 (async function init() {
   resetLog();
+  renderInspector();
+  setSse('idle');
   refreshHealth();
   setInterval(refreshHealth, 15000);
-  setInterval(refreshStreamInfo, 5000); // the stream monitor refreshes every 5 seconds
-  state.statusTimer = setInterval(checkQueuedMessages, 3000);
+  setInterval(refreshStreamInfo, 5000);
+  setInterval(checkQueuedMessages, 3000);
   try {
     await loadUsers();
+    resolveIdentity();
     await loadRooms();
     await refreshStreamInfo();
-    if (state.rooms.length) await openRoom(state.rooms[0].id);
+    const savedRoom = Number(store.get('sessionStorage', 'chat.room'));
+    const first = state.rooms.find((r) => r.id === savedRoom) || state.rooms[0];
+    if (first) await openRoom(first.id);
+    else renderRoomBar();
   } catch (err) {
     toast(`Could not load data: ${err.message}`, 'error');
   }

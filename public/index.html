@@ -4,108 +4,160 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Live Chat · Group 10</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="bar">
-    <div class="bar-id">
-      <span class="bar-name">live-chat</span>
-      <span class="bar-sep">/</span>
-      <span class="bar-group">group-10</span>
-      <span class="bar-course">SENG315 &amp; SENG451 · Homework II</span>
+  <!-- ============ top bar: project, rooms, health, identity ============ -->
+  <header class="top">
+    <div class="brand">
+      <span class="brand-name">live-chat</span>
+      <span class="brand-group">group&nbsp;10</span>
     </div>
-    <ul class="bar-status" id="health" aria-label="Service status">
-      <li class="svc" data-service="api"><i aria-hidden="true"></i>api</li>
-      <li class="svc" data-service="database"><i aria-hidden="true"></i>postgres</li>
-      <li class="svc" data-service="redis"><i aria-hidden="true"></i>redis</li>
-      <li class="svc" id="sse-state" data-state="idle" title="Live connection of the open room (Server-Sent Events)"><i aria-hidden="true"></i><span>sse</span></li>
+
+    <nav class="rooms" aria-label="Rooms">
+      <div class="room-tabs" id="room-tabs" role="tablist" aria-label="Chat rooms"></div>
+      <button class="icon-btn" id="new-room-btn" type="button" aria-label="Create a room" title="Create a room">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>
+      </button>
+    </nav>
+
+    <ul class="health" id="health" aria-label="Service status">
+      <li data-service="api">api</li>
+      <li data-service="database">postgres</li>
+      <li data-service="redis">redis</li>
     </ul>
+
+    <button class="me" id="me-btn" type="button" aria-haspopup="dialog">
+      <span class="avatar" id="me-avatar" aria-hidden="true">?</span>
+      <span class="me-text"><span class="me-label">this tab</span><span id="me-name">choose user</span></span>
+    </button>
   </header>
 
-  <main class="grid">
-    <aside class="rail">
-      <section class="block">
-        <h2 class="label"><label for="user-select">identity</label></h2>
-        <select id="user-select"><option value="">Select a user…</option></select>
-        <details id="register" class="fold">
-          <summary>new user</summary>
-          <form id="register-form" class="stack" novalidate>
-            <input id="reg-username" placeholder="username (letters, digits, _)" autocomplete="off" aria-label="Username">
-            <input id="reg-display" placeholder="Display name" autocomplete="off" aria-label="Display name">
-            <button type="submit">Register</button>
-          </form>
-        </details>
-      </section>
+  <!-- ============ live pipeline: the architecture as the interface ============ -->
+  <section class="pipeline" id="pipeline" aria-label="Message pipeline (live)">
+    <div class="node" data-node="tab">
+      <span class="node-k">browser</span>
+      <span class="node-title" id="pl-tab">this tab</span>
+      <span class="node-v" id="pl-sse">connecting…</span>
+    </div>
+    <div class="edge" data-edge="post"><span class="edge-label">POST → 202</span></div>
+    <div class="node" data-node="stream">
+      <span class="node-k">redis stream</span>
+      <span class="node-title" data-k="stream">chat:messages</span>
+      <span class="node-v"><b data-k="length">–</b> entries</span>
+    </div>
+    <div class="edge" data-edge="read"><span class="edge-label">XREADGROUP</span></div>
+    <div class="node" data-node="group">
+      <span class="node-k">consumer group</span>
+      <span class="node-title" data-k="group">–</span>
+      <span class="node-v"><b data-k="pending">–</b> pending · <b data-k="consumers">–</b> consumer</span>
+    </div>
+    <div class="edge" data-edge="insert"><span class="edge-label">INSERT · XACK</span></div>
+    <div class="node" data-node="pg">
+      <span class="node-k">postgresql</span>
+      <span class="node-title">messages</span>
+      <span class="node-v"><b id="pl-rows">–</b> in this room</span>
+    </div>
+    <div class="edge" data-edge="sse"><span class="edge-label">SSE push</span></div>
+    <div class="node" data-node="clients">
+      <span class="node-k">browsers</span>
+      <span class="node-title" id="pl-room">–</span>
+      <span class="node-v">live update</span>
+    </div>
 
-      <section class="block block-rooms">
-        <div class="block-head">
-          <h2 class="label">rooms <span id="room-count" class="label-count"></span></h2>
-          <button class="ghost" id="refresh-rooms" type="button">refresh</button>
-        </div>
-        <ul id="room-list" class="rooms"></ul>
-        <details class="fold">
-          <summary>new room</summary>
-          <form id="room-form" class="stack" novalidate>
-            <input id="room-name" placeholder="Room name" autocomplete="off" aria-label="Room name">
-            <input id="room-desc" placeholder="Description (optional)" autocomplete="off" aria-label="Room description">
-            <button type="submit">Create room</button>
-          </form>
-        </details>
-      </section>
-    </aside>
+    <div class="drop" aria-hidden="true"><div class="edge edge-down" data-edge="dead"></div></div>
+    <div class="node node-dead" data-node="dead">
+      <span class="node-k">dead-letter</span>
+      <span class="node-v"><b data-k="dead">–</b> entries</span>
+    </div>
+  </section>
 
-    <section class="room" id="chat" aria-labelledby="room-title">
-      <header class="room-head">
+  <!-- ============ workspace ============ -->
+  <main class="work">
+    <section class="convo" aria-labelledby="room-title">
+      <header class="room-bar">
         <div class="room-id">
-          <h1 id="room-title">Select a room</h1>
-          <p id="room-desc-text" class="muted">Choose a user and a room on the left.</p>
+          <h1 id="room-title">No room selected</h1>
+          <p id="room-desc" class="muted"></p>
         </div>
-        <div class="room-actions">
-          <span id="members" class="muted"></span>
-          <button id="join-btn" type="button" hidden>Join room</button>
-          <button id="leave-btn" class="ghost" type="button" hidden>Leave</button>
+        <div class="room-people">
+          <span class="avatars" id="room-avatars" aria-hidden="true"></span>
+          <span class="muted" id="room-members"></span>
+          <button class="text-btn" id="leave-btn" type="button" hidden>Leave room</button>
         </div>
       </header>
 
-      <ol id="messages" class="timeline" aria-live="polite"></ol>
+      <ol class="feed" id="feed" aria-live="polite" aria-label="Messages"></ol>
 
-      <form id="message-form" class="composer" novalidate>
-        <textarea id="message-input" rows="2" maxlength="1000" aria-label="Message"
-          placeholder="Write a message…" disabled></textarea>
-        <div class="composer-foot">
-          <span class="hint">Enter to send · Shift+Enter for a new line</span>
-          <span id="char-count" class="count">0 / 1000</span>
-          <button type="submit" id="send-btn" disabled>Send</button>
-        </div>
+      <div class="join-bar" id="join-bar" hidden>
+        <p id="join-text"></p>
+        <button id="join-btn" type="button">Join room</button>
+      </div>
+
+      <form class="composer" id="composer" novalidate hidden>
+        <label class="sr-only" for="message-input">Message</label>
+        <textarea id="message-input" rows="1" maxlength="1000" placeholder="Write a message"></textarea>
+        <span class="char-count" id="char-count" aria-live="polite"></span>
+        <button class="send" id="send-btn" type="submit" aria-label="Send message">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h11M9 4l4 4-4 4"/></svg>
+        </button>
       </form>
+      <p class="composer-hint" id="composer-hint" hidden>Enter sends · Shift+Enter adds a line · click a message to inspect it</p>
     </section>
 
-    <aside class="monitor" aria-label="Redis Stream monitor">
-      <div class="block-head">
-        <h2 class="label">redis stream</h2>
-        <button class="ghost" id="refresh-stream" type="button">refresh</button>
+    <aside class="side" aria-label="Details">
+      <div class="side-tabs" role="tablist" aria-label="Side panel">
+        <button role="tab" id="tab-inspect" aria-controls="panel-inspect" aria-selected="true" type="button">Inspector</button>
+        <button role="tab" id="tab-log" aria-controls="panel-log" aria-selected="false" type="button" tabindex="-1">Event log <span class="tab-count" id="log-count"></span></button>
       </div>
-      <p class="stream-name" id="stream-name">–</p>
-
-      <dl id="stream-info" class="metrics">
-        <div class="metric"><dt>entries</dt><dd data-k="length">–</dd></div>
-        <div class="metric" data-metric="pending"><dt>pending</dt><dd data-k="pending">–</dd></div>
-        <div class="metric" data-metric="dead"><dt>dead-letter</dt><dd data-k="dead">–</dd></div>
-        <div class="metric"><dt>consumers</dt><dd data-k="consumers">–</dd></div>
-      </dl>
-
-      <dl class="kv">
-        <dt>group</dt><dd data-k="group">–</dd>
-        <dt>last delivered</dt><dd data-k="last">–</dd>
-      </dl>
-
-      <div class="block-head log-head">
-        <h2 class="label">event log <span class="label-note">this tab</span></h2>
-        <button class="ghost" id="clear-log" type="button">clear</button>
-      </div>
-      <ol id="log" class="log"></ol>
+      <section class="panel" id="panel-inspect" role="tabpanel" aria-labelledby="tab-inspect"></section>
+      <section class="panel" id="panel-log" role="tabpanel" aria-labelledby="tab-log" hidden>
+        <div class="log-tools">
+          <span class="muted">What this tab sent and received</span>
+          <button class="text-btn" id="clear-log" type="button">Clear</button>
+        </div>
+        <ol class="log" id="log"></ol>
+      </section>
     </aside>
   </main>
+
+  <!-- ============ dialogs ============ -->
+  <dialog class="sheet" id="who-dialog" aria-labelledby="who-title">
+    <form method="dialog" class="sheet-close"><button class="icon-btn" aria-label="Close" value="cancel">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></form>
+    <h2 id="who-title">Who is chatting in this tab?</h2>
+    <p class="muted">Each tab keeps its own user, so two tabs can talk to each other.</p>
+    <ul class="who-list" id="who-list"></ul>
+    <details class="who-new">
+      <summary>Register a new user</summary>
+      <form id="register-form" class="fields" novalidate>
+        <label for="reg-username">Username <span class="muted">3–30 letters, digits or _</span></label>
+        <input id="reg-username" autocomplete="off" required>
+        <label for="reg-display">Display name</label>
+        <input id="reg-display" autocomplete="off" required>
+        <p class="field-error" id="register-error" role="alert" hidden></p>
+        <button type="submit">Register and continue</button>
+      </form>
+    </details>
+  </dialog>
+
+  <dialog class="sheet" id="room-dialog" aria-labelledby="room-dialog-title">
+    <form method="dialog" class="sheet-close"><button class="icon-btn" aria-label="Close" value="cancel">
+      <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg></button></form>
+    <h2 id="room-dialog-title">New room</h2>
+    <p class="muted">You become its first member.</p>
+    <form id="room-form" class="fields" novalidate>
+      <label for="room-name">Name <span class="muted">3–50 characters, unique</span></label>
+      <input id="room-name" autocomplete="off" required>
+      <label for="room-desc-input">Description <span class="muted">optional</span></label>
+      <input id="room-desc-input" autocomplete="off">
+      <p class="field-error" id="room-error" role="alert" hidden></p>
+      <button type="submit">Create room</button>
+    </form>
+  </dialog>
 
   <div id="toasts" class="toasts" role="status"></div>
   <script src="/app.js"></script>
