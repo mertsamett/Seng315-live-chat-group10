@@ -47,7 +47,13 @@ function parseEntry(id, fields) {
   if (!content || content.length > config.message.maxLength) throw new InvalidStreamEntryError('invalid content');
   if (Number.isNaN(sentAt.getTime())) throw new InvalidStreamEntryError('invalid sentAt');
 
-  return { streamId: id, roomId, userId, content, sentAt };
+  let replyToId = null;
+  if (fields.replyToId !== undefined && fields.replyToId !== '') {
+    replyToId = Number(fields.replyToId);
+    if (!Number.isInteger(replyToId) || replyToId <= 0) throw new InvalidStreamEntryError('invalid replyToId');
+  }
+
+  return { streamId: id, roomId, userId, content, sentAt, replyToId };
 }
 
 class MessageConsumer {

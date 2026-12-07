@@ -54,6 +54,11 @@ describe('Messaging layer', () => {
       .toThrow('invalid roomId');
     expect(() => parseEntry('1-0', { type: 'chat.message', roomId: '1', userId: '1', content: '  ', sentAt: new Date().toISOString() }))
       .toThrow('invalid content');
+    const sentAt = new Date().toISOString();
+    expect(parseEntry('1-0', { type: 'chat.message', roomId: '1', userId: '1', content: 'a', sentAt }).replyToId).toBeNull();
+    expect(parseEntry('1-0', { type: 'chat.message', roomId: '1', userId: '1', content: 'a', sentAt, replyToId: '7' }).replyToId).toBe(7);
+    expect(() => parseEntry('1-0', { type: 'chat.message', roomId: '1', userId: '1', content: 'a', sentAt, replyToId: 'x' }))
+      .toThrow('invalid replyToId');
   });
 
   test('M3 consumer group reads, stores and acknowledges (XREADGROUP + XACK)', async () => {

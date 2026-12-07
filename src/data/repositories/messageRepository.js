@@ -4,13 +4,22 @@
 const { Op } = require('sequelize');
 const { Message, User } = require('../models');
 
+const AUTHOR = { model: User, as: 'author', attributes: ['id', 'username', 'displayName'] };
+// The message being answered, with its author, so the UI can show a short quote.
+const REPLY_TO = {
+  model: Message,
+  as: 'replyTo',
+  attributes: ['id', 'userId', 'content', 'streamId'],
+  include: [AUTHOR],
+};
+
 // Saves a message coming from the Redis Stream.
 // findOrCreate on the unique streamId makes the operation idempotent:
 // if the consumer receives the same stream entry twice, only one row exists.
-async function saveMessageFromStream({ streamId, roomId, userId, content, sentAt }) {
+async function saveMessageFromStream({ streamId, roomId, userId, content, sentAt, replyToId = null }) {
   const [message, created] = await Message.findOrCreate({
     where: { streamId },
-    defaults: { roomId, userId, content, sentAt },
+    defaults: { roomId, userId, content, sentAt, replyToId },
   });
   return { message: message.toJSON(), created };
 }
@@ -23,7 +32,7 @@ async function listMessages(roomId, { limit = 50, before } = {}) {
 
   const rows = await Message.findAll({
     where,
-    include: [{ model: User, as: 'author', attributes: ['id', 'username', 'displayName'] }],
+    include: [AUTHOR, REPLY_TO],
     order: [['id', 'DESC']],
     limit,
   });
@@ -33,8 +42,14 @@ async function listMessages(roomId, { limit = 50, before } = {}) {
 async function findMessageByStreamId(streamId) {
   const message = await Message.findOne({
     where: { streamId },
-    include: [{ model: User, as: 'author', attributes: ['id', 'username', 'displayName'] }],
+    include: [AUTHOR, REPLY_TO],
   });
+  return message ? message.toJSON() : null;
+}
+
+// A message of the given room, used to check the target of a reply.
+async function findMessageInRoom(id, roomId) {
+  const message = await Message.findOne({ where: { id, roomId }, attributes: ['id'] });
   return message ? message.toJSON() : null;
 }
 
@@ -42,4 +57,4 @@ async function countMessages(roomId) {
   return Message.count({ where: roomId ? { roomId } : {} });
 }
 
-module.exports = { saveMessageFromStream, listMessages, findMessageByStreamId, countMessages };
+module.exports = { saveMessageFromStream, listMessages, findMessageByStreamId, findMessageInRoom, countMessages };

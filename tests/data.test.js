@@ -103,6 +103,22 @@ describe('Data layer', () => {
     expect(rows[0].content).toBe('hello');
   });
 
+  test('D12 a reply stores the id of the answered message and lists it with a quote', async () => {
+    const room = await ChatRoom.findOne({ where: { name: 'data-room' } });
+    const { message: original } = await messageRepository.saveMessageFromStream({
+      streamId: '400-0', roomId: room.id, userId: alice.id, content: 'question?', sentAt: new Date(),
+    });
+    await messageRepository.saveMessageFromStream({
+      streamId: '400-1', roomId: room.id, userId: bob.id, content: 'answer', sentAt: new Date(), replyToId: original.id,
+    });
+    const reply = await messageRepository.findMessageByStreamId('400-1');
+    expect(reply.replyToId).toBe(original.id);
+    expect(reply.replyTo).toMatchObject({ id: original.id, content: 'question?' });
+    expect(reply.replyTo.author.username).toBe('alice');
+    expect(await messageRepository.findMessageInRoom(original.id, room.id)).toMatchObject({ id: original.id });
+    expect(await messageRepository.findMessageInRoom(original.id, 99999)).toBeNull();
+  });
+
   test('D11 room names are unique regardless of letter case (index on lower(name))', async () => {
     await ChatRoom.create({ name: 'case-room', createdBy: alice.id });
     await expect(ChatRoom.create({ name: 'CASE-Room', createdBy: alice.id })).rejects.toHaveProperty(

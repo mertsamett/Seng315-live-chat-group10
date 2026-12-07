@@ -14,7 +14,7 @@ class MessagingUnavailableError extends Error {
   }
 }
 
-async function publishChatMessage({ roomId, userId, content }) {
+async function publishChatMessage({ roomId, userId, content, replyToId = null }) {
   if (!isRedisReady()) throw new MessagingUnavailableError();
 
   const fields = {
@@ -24,6 +24,8 @@ async function publishChatMessage({ roomId, userId, content }) {
     content,
     sentAt: new Date().toISOString(),
   };
+  // Stream fields are strings; the field is left out for a normal message.
+  if (replyToId) fields.replyToId = String(replyToId);
 
   // '*' lets Redis generate a time-based id such as "1764763200000-0".
   // MAXLEN ~ keeps the stream from growing forever; stored messages live in PostgreSQL.

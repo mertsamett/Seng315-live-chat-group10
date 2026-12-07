@@ -38,6 +38,8 @@ const schemas = {
       'string.empty': 'content must not be empty',
       'string.max': `content must be at most ${config.message.maxLength} characters`,
     }),
+    // Optional: id of a stored message of the same room that this message answers.
+    replyToId: Joi.number().integer().positive().optional(),
   }),
 
   listMessagesQuery: Joi.object({

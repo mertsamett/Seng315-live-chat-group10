@@ -7,7 +7,7 @@ const { publishChatMessage } = require('../../messaging');
 const { validate } = require('../middleware/validate');
 const schemas = require('../validation/schemas');
 const asyncHandler = require('../asyncHandler');
-const { notFound, conflict, forbidden } = require('../errors');
+const { notFound, conflict, forbidden, badRequest } = require('../errors');
 const { openRoomEventStream } = require('../sse');
 
 const router = express.Router();
@@ -110,17 +110,21 @@ router.post(
   asyncHandler(async (req, res) => {
     const roomId = req.params.id;
     const { userId, content } = req.body;
+    const replyToId = req.body.replyToId || null;
     await requireRoom(roomId);
     await requireUser(userId);
     if (!(await roomRepository.isMember(roomId, userId))) {
       throw forbidden('User must join the room before sending messages');
     }
+    if (replyToId && !(await messageRepository.findMessageInRoom(replyToId, roomId))) {
+      throw badRequest('replyToId must be a stored message of this room');
+    }
 
-    const { streamId, sentAt } = await publishChatMessage({ roomId, userId, content });
+    const { streamId, sentAt } = await publishChatMessage({ roomId, userId, content, replyToId });
     res
       .status(202)
       .location(`/api/messages/${streamId}`)
-      .json({ data: { streamId, status: 'queued', roomId, userId, content, sentAt } });
+      .json({ data: { streamId, status: 'queued', roomId, userId, content, replyToId, sentAt } });
   })
 );
 
