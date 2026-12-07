@@ -129,6 +129,27 @@ describe('API layer - messages (end-to-end through Redis Streams)', () => {
     expect(res.status).toBe(404);
   });
 
+  test('A22 a reply points to a stored message of the same room', async () => {
+    const list = await request(app).get(`/api/rooms/${room.id}/messages`);
+    const target = list.body.data[list.body.data.length - 1];
+    const res = await request(app)
+      .post(`/api/rooms/${room.id}/messages`)
+      .send({ userId: guest.id, content: 'replying', replyToId: target.id });
+    expect(res.status).toBe(202);
+    expect(res.body.data.replyToId).toBe(target.id);
+
+    const stored = await waitFor(async () => {
+      const r = await request(app).get(`/api/messages/${res.body.data.streamId}`);
+      return r.status === 200 && r.body.data.status === 'stored' ? r.body.data.message : null;
+    });
+    expect(stored.replyTo).toMatchObject({ id: target.id, content: target.content });
+
+    const unknown = await request(app)
+      .post(`/api/rooms/${room.id}/messages`)
+      .send({ userId: guest.id, content: 'to nowhere', replyToId: 999999 });
+    expect(unknown.status).toBe(400);
+  });
+
   test('A14 limit query parameter is validated', async () => {
     expect((await request(app).get(`/api/rooms/${room.id}/messages?limit=500`)).status).toBe(400);
     expect((await request(app).get(`/api/rooms/${room.id}/messages?limit=1`)).body.data).toHaveLength(1);

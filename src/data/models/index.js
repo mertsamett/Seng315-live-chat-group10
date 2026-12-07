@@ -22,4 +22,7 @@ Message.belongsTo(ChatRoom, { foreignKey: 'roomId', as: 'room' });
 User.hasMany(Message, { foreignKey: 'userId', as: 'messages', onDelete: 'CASCADE' });
 Message.belongsTo(User, { foreignKey: 'userId', as: 'author' });
 
+// A message may reply to an earlier message.
+Message.belongsTo(Message, { foreignKey: 'replyToId', as: 'replyTo', onDelete: 'SET NULL' });
+
 module.exports = { sequelize, User, ChatRoom, RoomMember, Message };

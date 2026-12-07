@@ -22,6 +22,8 @@ module.exports = (sequelize) =>
         unique: true,
       },
       sentAt: { type: DataTypes.DATE, allowNull: false },
+      // Optional: the earlier message this one answers (null for a normal message).
+      replyToId: { type: DataTypes.INTEGER, allowNull: true },
     },
     {
       tableName: 'messages',

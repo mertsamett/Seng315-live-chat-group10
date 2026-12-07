@@ -79,7 +79,7 @@ Errors are `{ "error": { "code": "...", "message": "..." } }`; validation errors
 | DELETE | `/rooms/:id?userId=` | Delete a room (creator only) | 204 |
 | POST | `/rooms/:id/members` | Join a room `{userId}` | 201 / 200 |
 | DELETE | `/rooms/:id/members/:userId` | Leave a room | 204 |
-| POST | `/rooms/:id/messages` | Send a message `{userId, content}` → Redis Stream | **202** |
+| POST | `/rooms/:id/messages` | Send a message `{userId, content, replyToId?}` → Redis Stream. `replyToId` (optional) answers a stored message of the same room | **202** |
 | GET | `/rooms/:id/messages?limit=&before=` | Stored messages, oldest first, with paging | 200 |
 | GET | `/rooms/:id/events` | Server-Sent Events: messages as soon as they are stored | 200 (stream) |
 | GET | `/messages/:streamId` | Status of a sent message: `stored` (200), `queued` (202), `failed` (200, moved to the dead-letter stream) or unknown (404) | 200 / 202 / 404 |
@@ -123,11 +123,11 @@ idempotent: the same entry can never be stored twice. Deleting a room cascades t
 The tests use their own database (`livechat_test`) and Redis database 1 and empty them first, so never point
 `TEST_DATABASE_URL` / `TEST_REDIS_URL` at real data.
 
-- `tests/api.test.js` – 21 tests: endpoints, validation, status codes, end-to-end message flow, message status
+- `tests/api.test.js` – 22 tests: endpoints, validation, status codes, end-to-end message flow, replies, message status
   (stored / failed / 404), two simultaneous requests for the same room name
 - `tests/messaging.test.js` – 9 tests: XADD, consumer group + XACK, retry with XCLAIM, dead-letter, delivery
   state, Redis client unavailable
-- `tests/data.test.js` – 11 tests: migrations, constraints, relationships, idempotency, cascade delete,
+- `tests/data.test.js` – 12 tests: migrations, constraints, relationships, idempotency, replies, cascade delete,
   persistence, case-insensitive room names
 
 The Postman collection (19 requests, 24 assertions) can be run with
