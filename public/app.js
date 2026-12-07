@@ -299,24 +299,21 @@ function dotPoint(nodeName) {
   return { x: dot.left + dot.width / 2 - box.left, y: dot.top + dot.height / 2 - box.top };
 }
 
+// The train seen from above, like the map it runs on: a carriage and a locomotive
+// with a rounded nose. Body parts use currentColor, so the colour can be animated.
 function trainElement() {
   const train = el('span', 'train');
   train.setAttribute('aria-hidden', 'true');
   const svg = document.createElementNS(SVG_NS, 'svg');
-  svg.setAttribute('viewBox', '0 0 46 14');
+  svg.setAttribute('viewBox', '0 0 48 12');
+  const dark = { fill: '#151412', 'fill-opacity': 0.32 };
   const parts = [
-    ['rect', { x: 1, y: 2, width: 19, height: 9, rx: 2.5, fill: 'currentColor' }],
-    ['rect', { x: 19.5, y: 7, width: 4, height: 1.6, fill: 'currentColor' }],
-    ['path', { d: 'M23 2h14.5c4.2 0 7.5 3.3 7.5 7.5V11H23z', fill: 'currentColor' }],
-    ['rect', { x: 4, y: 4, width: 3, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
-    ['rect', { x: 9, y: 4, width: 3, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
-    ['rect', { x: 14, y: 4, width: 3, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
-    ['rect', { x: 26, y: 4, width: 5, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
-    ['path', { d: 'M36 4h2.5c2 0 3.6 1.3 4.2 3H36z', fill: '#151412', 'fill-opacity': 0.55 }],
-    ['circle', { cx: 5.5, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
-    ['circle', { cx: 15.5, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
-    ['circle', { cx: 28, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
-    ['circle', { cx: 39, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
+    ['rect', { x: 1, y: 1.5, width: 20, height: 9, rx: 3, fill: 'currentColor' }],
+    ['rect', { x: 20.5, y: 5.25, width: 4, height: 1.5, fill: 'currentColor' }],
+    ['path', { d: 'M24 1.5h14c5 0 9 2 9 4.5s-4 4.5-9 4.5H24z', fill: 'currentColor' }],
+    ['rect', { x: 3.5, y: 4.4, width: 15, height: 3.2, rx: 1.4, ...dark }],
+    ['rect', { x: 26.5, y: 4.4, width: 10, height: 3.2, rx: 1.4, ...dark }],
+    ['path', { d: 'M40.5 3c3 .4 5.1 1.6 5.7 3-.6 1.4-2.7 2.6-5.7 3z', fill: '#151412', 'fill-opacity': 0.5 }],
   ];
   for (const [tag, attrs] of parts) {
     const node = document.createElementNS(SVG_NS, tag);
@@ -332,42 +329,102 @@ function stationColor(nodeName) {
   return node ? getComputedStyle(node).getPropertyValue('--st').trim() : '';
 }
 
-const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+const routeOf = (edges) => [EDGES[edges[0]][0], ...edges.map((name) => EDGES[name][1])];
 
-// Runs a train along the given commands. At every station it stops briefly
-// and takes that station's colour; on "dead" it drops down the spur.
-async function fire(edges, kind = '') {
-  const route = [EDGES[edges[0]][0], ...edges.map((name) => EDGES[name][1])];
+function canAnimate() {
   const band = $('pipeline');
-  if (!band || band.offsetParent === null || reducedMotion()) {
-    route.slice(1).forEach((name) => ping(name, kind));
-    return;
-  }
-  const start = dotPoint(route[0]);
-  if (!start) return;
+  return Boolean(band && band.offsetParent !== null && !reducedMotion());
+}
+
+function placeTrain(stationName) {
+  const start = dotPoint(stationName);
+  if (!start) return null;
   const train = trainElement();
-  train.style.color = stationColor(route[0]);
+  train.style.color = stationColor(stationName);
   train.style.left = `${start.x}px`;
   train.style.top = `${start.y}px`;
-  band.appendChild(train);
+  $('pipeline').appendChild(train);
+  return train;
+}
+
+// Drives the train along the route. Between two stations its colour blends
+// from one station's colour into the next; on "dead" it turns down the spur.
+// The stop at a station is the animation's own delay (not a timer), so it keeps
+// its length even when the browser slows down timers.
+const DWELL = 160;
+async function runLegs(train, route, kind, firstDelay = 0) {
+  for (let i = 1; i < route.length; i += 1) {
+    const from = dotPoint(route[i - 1]);
+    const to = dotPoint(route[i]);
+    if (!from || !to) return;
+    const down = route[i] === 'dead';
+    const turn = down ? ' rotate(90deg)' : '';
+    const fromColor = stationColor(route[i - 1]);
+    const toColor = down ? stationColor('dead') : stationColor(route[i]);
+    await train.animate([
+      { left: `${from.x}px`, top: `${from.y}px`, color: fromColor, transform: `translate(-50%, -50%)${turn}` },
+      { left: `${to.x}px`, top: `${to.y}px`, color: toColor, transform: `translate(-50%, -50%)${turn}` },
+    ], {
+      duration: down ? 420 : 620,
+      delay: i === 1 ? firstDelay : DWELL,
+      easing: 'cubic-bezier(0.45, 0, 0.25, 1)',
+      fill: 'both',
+    }).finished;
+    train.style.color = toColor;
+    ping(route[i], kind);
+  }
+}
+
+async function retireTrain(train) {
   try {
-    for (let i = 1; i < route.length; i += 1) {
-      const from = dotPoint(route[i - 1]);
-      const to = dotPoint(route[i]);
-      if (!from || !to) break;
-      const down = route[i] === 'dead';
-      const turn = down ? ' rotate(90deg)' : '';
-      await train.animate([
-        { left: `${from.x}px`, top: `${from.y}px`, transform: `translate(-50%, -50%)${turn}` },
-        { left: `${to.x}px`, top: `${to.y}px`, transform: `translate(-50%, -50%)${turn}` },
-      ], { duration: down ? 420 : 560, easing: 'cubic-bezier(0.45, 0, 0.25, 1)', fill: 'forwards' }).finished;
-      train.style.color = stationColor(route[i]);
-      ping(route[i], kind);
-      if (i < route.length - 1) await wait(160);
-    }
     await train.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, fill: 'forwards' }).finished;
   } finally {
     train.remove();
+  }
+}
+
+// A whole trip in one go (for example a message sent from another tab:
+// this tab first hears about it when it is already in the stream).
+async function fire(edges, kind = '') {
+  const route = routeOf(edges);
+  if (!canAnimate()) { route.slice(1).forEach((name) => ping(name, kind)); return; }
+  const train = placeTrain(route[0]);
+  if (!train) return;
+  try {
+    await runLegs(train, route, kind);
+  } finally {
+    await retireTrain(train);
+  }
+}
+
+// This tab's own message: one train leaves the browser when the API answers 202,
+// waits at the stream while the entry is queued, and goes on when the consumer
+// reports it as stored (or failed). streamId -> { train, arrived, timer }
+const journeys = new Map();
+
+function departTrain(streamId) {
+  if (!canAnimate()) { ping('stream'); return; }
+  const train = placeTrain('tab');
+  if (!train) return;
+  const journey = { train, arrived: runLegs(train, ['tab', 'stream'], '') };
+  // if no answer comes (e.g. the page lost its connection) the train leaves quietly
+  journey.timer = setTimeout(() => {
+    journeys.delete(streamId);
+    journey.arrived.finally(() => retireTrain(train));
+  }, 20000);
+  journeys.set(streamId, journey);
+}
+
+async function continueTrain(streamId, edges, kind) {
+  const journey = journeys.get(streamId);
+  if (!journey) { fire(edges, kind); return; }
+  journeys.delete(streamId);
+  clearTimeout(journey.timer);
+  try {
+    await journey.arrived;
+    await runLegs(journey.train, routeOf(edges), kind, DWELL);
+  } finally {
+    await retireTrain(journey.train);
   }
 }
 
@@ -1130,7 +1187,7 @@ function showStoredMessage(msg, source = 'sync') {
       if (document.hidden || !document.hasFocus()) playChime();
     }
   }
-  fire(['read', 'insert', 'sse'], 'ok');
+  continueTrain(msg.streamId, ['read', 'insert', 'sse'], 'ok');
   log(source === 'sync' ? 'sse' : source, ['stored ', { b: msg.streamId }, ` · ${who}`]);
 }
 
@@ -1141,7 +1198,7 @@ function showFailedMessage(streamId, reason) {
   rec.status = 'failed';
   rec.error = reason || 'processing failed';
   updateRow(streamId);
-  fire(['read', 'dead'], 'bad');
+  continueTrain(streamId, ['read', 'dead'], 'bad');
   log('fail', ['dead-letter ', { b: streamId }, ` · ${rec.error}`]);
   toast('A message could not be stored', 'error', { label: 'Try again', run: () => retryMessage(streamId) });
   refreshStreamInfo();
@@ -1412,7 +1469,8 @@ async function sendMessage(content, replyTo = null) {
     if (replyTo && replyTo.id && !replyTo.missing) body.replyToId = replyTo.id;
     const queued = await api('POST', `/api/rooms/${roomId}/messages`, body);
     if (body.replyToId) queued.replyTo = replyTo; // show the quote while the message is queued
-    fire(['post']);
+    // the consumer may already have stored it (the SSE event can beat the 202 answer)
+    if (state.recs.get(queued.streamId)?.status !== 'stored') departTrain(queued.streamId);
     log('xadd', ['202 Accepted · ', { b: queued.streamId }]);
     // Show the message right away as "queued"; SSE turns it into "stored".
     if (state.room && state.room.id === roomId && !state.recs.has(queued.streamId)) {

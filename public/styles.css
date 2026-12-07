@@ -210,9 +210,9 @@ button:disabled { background: var(--line-strong); color: var(--muted); cursor: n
 }
 .station-dead .dot { width: 12px; height: 12px; margin: 0; border-width: 2.5px; }
 .station-dead .node-k { letter-spacing: 0.04em; }
-/* the train: a small locomotive and one carriage, takes the colour of the last station it passed */
+/* the train, seen from above: its colour blends from station to station */
 .train {
-  position: absolute; z-index: 3; left: 0; top: 0; width: 46px; height: 14px; pointer-events: none;
+  position: absolute; z-index: 3; left: 0; top: 0; width: 48px; height: 12px; pointer-events: none;
   color: var(--st-browser); transform: translate(-50%, -50%);
   filter: drop-shadow(0 0 6px color-mix(in srgb, currentColor 55%, transparent));
   transition: color 240ms var(--ease);
@@ -586,7 +586,7 @@ body.wide .pipeline { display: none; }
   .station { padding: 0 2px; }
   .station .node-title, .line .node-v, .cmd { display: none; }
   .node-k { font-size: 9.5px; letter-spacing: 0.02em; }
-  .train { width: 34px; height: 11px; }
+  .train { width: 36px; height: 9px; }
   .work { display: block; }
   .convo { height: 82vh; }
   .room-bar { padding: 18px 18px 14px; flex-wrap: wrap; align-items: center; }
