@@ -1,0 +1,54 @@
+{
+  "name": "live-chat-group10",
+  "version": "1.0.0",
+  "description": "Live Chat Application (Chat API) - SENG315 & SENG451 Homework II, Group 10. REST API (Express), Redis Streams messaging and Sequelize/PostgreSQL data layer.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "migrate": "node src/data/migrate.js",
+    "migrate:down": "node src/data/migrate.js down",
+    "demo:dead-letter": "node scripts/demo-dead-letter.js",
+    "test": "jest --runInBand",
+    "test:data": "jest --runInBand tests/data.test.js",
+    "test:messaging": "jest --runInBand tests/messaging.test.js",
+    "test:api": "jest --runInBand tests/api.test.js"
+  },
+  "keywords": [
+    "express",
+    "redis-streams",
+    "sequelize",
+    "postgresql",
+    "chat"
+  ],
+  "author": "Group 10 - Metin Mert Öztoprak, Mert Samet Kurtuluş, Kağan Karkı",
+  "license": "MIT",
+  "dependencies": {
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "helmet": "^7.2.0",
+    "joi": "^17.13.3",
+    "morgan": "^1.10.0",
+    "pg": "^8.13.1",
+    "pg-hstore": "^2.3.4",
+    "redis": "^4.7.0",
+    "sequelize": "^6.37.5",
+    "umzug": "^3.8.2"
+  },
+  "devDependencies": {
+    "jest": "^29.7.0",
+    "supertest": "^7.0.0"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "jest": {
+    "testEnvironment": "node",
+    "setupFiles": [
+      "<rootDir>/tests/setup/env.js"
+    ],
+    "testTimeout": 20000,
+    "verbose": true
+  }
+}
