@@ -95,12 +95,12 @@ Example:
 POST /api/rooms/1/messages
 Content-Type: application/json
 
-{ "userId": 4, "content": "Hello everyone!" }
+{ "userId": 2, "content": "Hello everyone!" }
 ```
 ```json
 HTTP/1.1 202 Accepted
-{ "data": { "streamId": "1764763200000-0", "status": "queued", "roomId": 1, "userId": 4,
-            "content": "Hello everyone!", "sentAt": "2026-12-03T11:55:05.650Z" } }
+{ "data": { "streamId": "1796298905650-0", "status": "queued", "roomId": 1, "userId": 2,
+            "content": "Hello everyone!", "replyToId": null, "sentAt": "2026-12-03T11:55:05.650Z" } }
 ```
 
 A Postman collection with the full scenario and the error cases is in [`postman/`](postman/).
@@ -112,10 +112,11 @@ A Postman collection with the full scenario and the error cases is in [`postman/
 | `users` | id, username (unique), display_name, timestamps | 1–N `chat_rooms` (creator), N–M `chat_rooms` via `room_members`, 1–N `messages` |
 | `chat_rooms` | id, name (unique, case-insensitive through an index on `lower(name)`), description, created_by → users | N–M `users`, 1–N `messages` |
 | `room_members` | user_id → users, room_id → chat_rooms (composite PK), joined_at | join table |
-| `messages` | id, room_id → chat_rooms, user_id → users, content, stream_id (unique), sent_at, timestamps | N–1 room, N–1 user |
+| `messages` | id, room_id → chat_rooms, user_id → users, content, stream_id (unique), reply_to_id → messages (nullable), sent_at, timestamps | N–1 room, N–1 user, N–1 answered message (reply) |
 
 `messages.stream_id` stores the id of the Redis Stream entry. Its unique constraint makes the consumer
-idempotent: the same entry can never be stored twice. Deleting a room cascades to its members and messages.
+idempotent: the same entry can never be stored twice. Deleting a room cascades to its members and messages. `reply_to_id` uses `ON DELETE SET NULL`, so a reply
+is kept when the answered message is deleted.
 
 ## Tests
 
