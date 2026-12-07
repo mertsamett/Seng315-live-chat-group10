@@ -2,7 +2,7 @@
   "info": {
     "_postman_id": "c43fe0ee-6b7b-46b9-b7d6-6f065c119c61",
     "name": "Live Chat API - Group 10",
-    "description": "SENG315 & SENG451 Homework II - REST API of the Live Chat Application.\nRun '1. Scenario flow' in order (request 1 creates new names, so the scenario can be repeated), then '2. Error handling'. E10 deletes the test room; run it last.",
+    "description": "SENG315 & SENG451 Homework II - REST API of the Live Chat Application.\nRun '1. Scenario flow' in order (request 1 creates new names, so the scenario can be repeated), then '2. Error handling'. E11 deletes the test room; run it last.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "item": [
@@ -324,7 +324,8 @@
                   "pm.test('stored in PostgreSQL with the same stream id', () => {",
                   "  pm.expect(body.status).to.eql('stored');",
                   "  pm.expect(body.message.streamId).to.eql(pm.collectionVariables.get('streamId'));",
-                  "});"
+                  "});",
+                  "pm.collectionVariables.set('messageId', body.message.id);"
                 ]
               }
             }
@@ -403,6 +404,52 @@
                   "  const [a, b] = [d.consumerGroup.lastDeliveredId, pm.collectionVariables.get('streamId')].map((id) => id.split('-').map(Number));",
                   "  pm.expect(a[0] > b[0] || (a[0] === b[0] && a[1] >= b[1])).to.be.true;",
                   "});"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "10. Owner replies to the message (202)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/rooms/{{roomId}}/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "rooms",
+                "{{roomId}}",
+                "messages"
+              ]
+            },
+            "description": "replyToId is the database id of a stored message of the same room. The reply goes through the same Redis Stream.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": {{ownerId}},\n  \"content\": \"Welcome! (reply)\",\n  \"replyToId\": {{messageId}}\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('202 Accepted', () => pm.response.to.have.status(202));",
+                  "pm.test('the reply points to the stored message', () => pm.expect(pm.response.json().data.replyToId).to.eql(Number(pm.collectionVariables.get('messageId'))));"
                 ]
               }
             }
@@ -774,7 +821,51 @@
           ]
         },
         {
-          "name": "E10. Owner deletes the room (204) – run last",
+          "name": "E10. Reply to a message that does not exist (400)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/rooms/{{roomId}}/messages",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "api",
+                "rooms",
+                "{{roomId}}",
+                "messages"
+              ]
+            },
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": {{memberId}},\n  \"content\": \"Answer to nothing\",\n  \"replyToId\": 999999999\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('400 VALIDATION_ERROR', () => { pm.response.to.have.status(400); pm.expect(pm.response.json().error.code).to.eql('VALIDATION_ERROR'); });"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "E11. Owner deletes the room (204) – run last",
           "request": {
             "method": "DELETE",
             "header": [],
@@ -859,6 +950,10 @@
     },
     {
       "key": "streamId",
+      "value": ""
+    },
+    {
+      "key": "messageId",
       "value": ""
     }
   ]
