@@ -4,8 +4,8 @@
 // Every action uses the REST API; the open room receives live updates through
 // Server-Sent Events (GET /api/rooms/:id/events). The band at the top draws the
 // message pipeline and animates each message on its way:
-//   browser --POST 202--> Redis Stream --XREADGROUP--> consumer group --INSERT/XACK--> PostgreSQL --SSE--> browsers
-//                                                          \--> dead-letter stream (failed)
+//   browser --POST/XADD--> Redis Stream --XREADGROUP--> consumer group --INSERT, then XACK--> PostgreSQL --SSE--> browsers
+//                                                          \--> dead-letter stream (invalid, or failed 3 times)
 
 const state = {
   users: [],
@@ -26,6 +26,9 @@ const state = {
   titleUnread: 0, // messages from others while this tab was in the background
   health: { api: 'up', database: 'up', redis: 'up' },
   bannerAction: null,
+  replyTo: null, // the stored message the next message answers
+  wide: false, // wide chat: pipeline and details panel hidden
+  sound: true, // chime for new messages while this tab is in the background
 };
 
 const $ = (id) => document.getElementById(id);
@@ -35,6 +38,7 @@ const ICONS = {
   clock: '<circle cx="8" cy="8" r="5.5"/><path d="M8 5v3.2l2 1.3"/>',
   x: '<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>',
   copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5V3.5a1 1 0 0 1 1-1h6.5"/>',
+  reply: '<path d="M6.5 4L3 7.5 6.5 11"/><path d="M3 7.5h6.5a4 4 0 0 1 4 4V13"/>',
 };
 const AVATAR_COLORS = ['#e8590c', '#2b6cb0', '#1f7a4a', '#b7791f', '#a3355f', '#0f766e', '#6b665d'];
 const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
@@ -131,7 +135,66 @@ const isMember = () => Boolean(state.room && state.userId && state.room.members.
 function updateTitle() {
   const base = state.room ? `#${state.room.name} · Live Chat` : 'Live Chat · Group 10';
   document.title = state.titleUnread ? `(${state.titleUnread}) ${base}` : base;
+  $('favicon').href = state.titleUnread ? '/img/favicon-unread.svg' : '/img/favicon.svg';
 }
+
+// ---------- sound for new messages ----------
+// A short two-note chime made with the Web Audio API (no sound file needed).
+// Browsers only allow audio after the user has interacted with the page once,
+// so the audio context is created on the first click or key press.
+let audioCtx = null;
+let lastChime = 0;
+function unlockAudio() {
+  if (audioCtx || !(window.AudioContext || window.webkitAudioContext)) return;
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+}
+document.addEventListener('pointerdown', unlockAudio, { once: true });
+document.addEventListener('keydown', unlockAudio, { once: true });
+
+function playChime() {
+  if (!state.sound || !audioCtx || Date.now() - lastChime < 1500) return;
+  lastChime = Date.now();
+  if (audioCtx.state === 'suspended') audioCtx.resume();
+  const t = audioCtx.currentTime;
+  [[880, 0], [1318.5, 0.11]].forEach(([freq, delay]) => {
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0, t + delay);
+    gain.gain.linearRampToValueAtTime(0.12, t + delay + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, t + delay + 0.32);
+    osc.connect(gain).connect(audioCtx.destination);
+    osc.start(t + delay);
+    osc.stop(t + delay + 0.34);
+  });
+}
+
+function setSound(on) {
+  state.sound = on;
+  store.set('localStorage', 'chat.sound', on ? '1' : '0');
+  const btn = $('sound-btn');
+  btn.setAttribute('aria-pressed', String(on));
+  btn.title = on ? 'Sound on: a chime plays for new messages while this tab is in the background'
+    : 'Sound off';
+}
+$('sound-btn').addEventListener('click', () => {
+  unlockAudio();
+  setSound(!state.sound);
+  toast(state.sound ? 'Sound on for new messages' : 'Sound off');
+});
+
+// ---------- wide chat ----------
+function setWide(on) {
+  state.wide = on;
+  store.set('localStorage', 'chat.wide', on ? '1' : '0');
+  document.body.classList.toggle('wide', on);
+  const btn = $('wide-btn');
+  btn.setAttribute('aria-pressed', String(on));
+  btn.setAttribute('aria-label', on ? 'Show the pipeline and details' : 'Wide chat');
+  btn.title = on ? 'Show the pipeline and the details panel (W)' : 'Wide chat: hide the pipeline and the details panel (W)';
+}
+$('wide-btn').addEventListener('click', () => setWide(!state.wide));
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) { state.titleUnread = 0; updateTitle(); }
 });
@@ -205,30 +268,107 @@ document.addEventListener('click', (e) => {
 });
 
 // ---------- pipeline band ----------
-const NEXT_NODE = { post: 'stream', read: 'group', insert: 'pg', sse: 'clients', dead: 'dead' };
+// Each command moves the message from one station to the next.
+const EDGES = {
+  post: ['tab', 'stream'],
+  read: ['stream', 'group'],
+  insert: ['group', 'pg'],
+  sse: ['pg', 'clients'],
+  dead: ['group', 'dead'],
+};
+
+function stationOf(name) {
+  return document.querySelector(`.pipeline [data-node="${name}"]`);
+}
 
 function ping(nodeName, kind) {
-  const node = document.querySelector(`.pipeline [data-node="${nodeName}"]`);
+  const node = stationOf(nodeName);
   if (!node) return;
-  const cls = kind === 'ok' ? 'ping-ok' : kind === 'bad' ? 'ping-bad' : 'ping';
+  const cls = kind === 'bad' && nodeName === 'dead' ? 'ping-bad' : 'ping';
   node.classList.add(cls);
   setTimeout(() => node.classList.remove(cls), 650);
 }
 
-// Sends a packet along the given edges one after another.
-function fire(edges, kind = '') {
-  edges.forEach((name, i) => {
-    setTimeout(() => {
-      const edge = document.querySelector(`.pipeline [data-edge="${name}"]`);
-      if (!edge) return;
-      const packet = el('span', `packet ${kind}`);
-      packet.addEventListener('animationend', () => {
-        packet.remove();
-        ping(NEXT_NODE[name], kind);
-      });
-      edge.appendChild(packet);
-    }, i * 420);
-  });
+// Centre of a station's dot, relative to the pipeline band.
+function dotPoint(nodeName) {
+  const node = stationOf(nodeName);
+  const band = $('pipeline');
+  if (!node || !band) return null;
+  const dot = node.querySelector('.dot').getBoundingClientRect();
+  const box = band.getBoundingClientRect();
+  return { x: dot.left + dot.width / 2 - box.left, y: dot.top + dot.height / 2 - box.top };
+}
+
+function trainElement() {
+  const train = el('span', 'train');
+  train.setAttribute('aria-hidden', 'true');
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 46 14');
+  const parts = [
+    ['rect', { x: 1, y: 2, width: 19, height: 9, rx: 2.5, fill: 'currentColor' }],
+    ['rect', { x: 19.5, y: 7, width: 4, height: 1.6, fill: 'currentColor' }],
+    ['path', { d: 'M23 2h14.5c4.2 0 7.5 3.3 7.5 7.5V11H23z', fill: 'currentColor' }],
+    ['rect', { x: 4, y: 4, width: 3, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
+    ['rect', { x: 9, y: 4, width: 3, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
+    ['rect', { x: 14, y: 4, width: 3, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
+    ['rect', { x: 26, y: 4, width: 5, height: 3, rx: 0.6, fill: '#151412', 'fill-opacity': 0.55 }],
+    ['path', { d: 'M36 4h2.5c2 0 3.6 1.3 4.2 3H36z', fill: '#151412', 'fill-opacity': 0.55 }],
+    ['circle', { cx: 5.5, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
+    ['circle', { cx: 15.5, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
+    ['circle', { cx: 28, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
+    ['circle', { cx: 39, cy: 12, r: 1.7, fill: '#151412', stroke: 'currentColor', 'stroke-width': 1 }],
+  ];
+  for (const [tag, attrs] of parts) {
+    const node = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
+    svg.appendChild(node);
+  }
+  train.appendChild(svg);
+  return train;
+}
+
+function stationColor(nodeName) {
+  const node = stationOf(nodeName);
+  return node ? getComputedStyle(node).getPropertyValue('--st').trim() : '';
+}
+
+const wait = (ms) => new Promise((resolve) => { setTimeout(resolve, ms); });
+
+// Runs a train along the given commands. At every station it stops briefly
+// and takes that station's colour; on "dead" it drops down the spur.
+async function fire(edges, kind = '') {
+  const route = [EDGES[edges[0]][0], ...edges.map((name) => EDGES[name][1])];
+  const band = $('pipeline');
+  if (!band || band.offsetParent === null || reducedMotion()) {
+    route.slice(1).forEach((name) => ping(name, kind));
+    return;
+  }
+  const start = dotPoint(route[0]);
+  if (!start) return;
+  const train = trainElement();
+  train.style.color = stationColor(route[0]);
+  train.style.left = `${start.x}px`;
+  train.style.top = `${start.y}px`;
+  band.appendChild(train);
+  try {
+    for (let i = 1; i < route.length; i += 1) {
+      const from = dotPoint(route[i - 1]);
+      const to = dotPoint(route[i]);
+      if (!from || !to) break;
+      const down = route[i] === 'dead';
+      const turn = down ? ' rotate(90deg)' : '';
+      await train.animate([
+        { left: `${from.x}px`, top: `${from.y}px`, transform: `translate(-50%, -50%)${turn}` },
+        { left: `${to.x}px`, top: `${to.y}px`, transform: `translate(-50%, -50%)${turn}` },
+      ], { duration: down ? 420 : 560, easing: 'cubic-bezier(0.45, 0, 0.25, 1)', fill: 'forwards' }).finished;
+      train.style.color = stationColor(route[i]);
+      ping(route[i], kind);
+      if (i < route.length - 1) await wait(160);
+    }
+    await train.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 260, fill: 'forwards' }).finished;
+  } finally {
+    train.remove();
+  }
 }
 
 function setPipeline(key, value) {
@@ -381,6 +521,7 @@ function setIdentity(userId) {
   if (userId) store.set('localStorage', 'chat.lastUser', userId);
   renderMe();
   renderRoomBar();
+  cancelReply({ focus: false });
   renderFeed();
   renderInspector();
   renderPipelineContext();
@@ -594,6 +735,7 @@ async function openRoom(roomId) {
   state.selected = null;
   state.newBelow = 0;
   $('jump-btn').hidden = true;
+  cancelReply({ focus: false });
   store.set('sessionStorage', 'chat.room', room.id);
   markActiveTab();
   setRecords(messages);
@@ -646,6 +788,7 @@ async function joinRoom(roomId) {
     if (!state.room || state.room.id !== room.id) return; // the user opened another room meanwhile
     state.room = room;
     renderRoomBar();
+    refreshRows();
     $('message-input').focus();
     log('info', ['joined ', { b: `#${room.name}` }]);
     toast(`You joined #${room.name}`, 'success');
@@ -669,6 +812,8 @@ $('leave-btn').addEventListener('click', async () => {
     if (state.room && state.room.id === room.id) {
       state.room = room;
       renderRoomBar();
+      cancelReply({ focus: false });
+      refreshRows();
       $('join-btn').focus();
     }
     log('info', ['left ', { b: `#${room.name}` }]);
@@ -752,51 +897,105 @@ function removeRecord(streamId) {
   renderPipelineContext();
 }
 
+function authorOf(msg) {
+  return msg.author || userById(msg.userId);
+}
+
+// The message a reply points to: from the API, or from the loaded history.
+function replyTarget(msg) {
+  if (!msg.replyToId) return null;
+  if (msg.replyTo) return msg.replyTo;
+  for (const rec of state.recs.values()) if (rec.msg.id === msg.replyToId) return rec.msg;
+  return { id: msg.replyToId, missing: true };
+}
+
+function quoteElement(target) {
+  const author = target.missing ? null : authorOf(target);
+  const quote = el('button', `m-quote${target.missing ? ' gone' : ''}`);
+  quote.type = 'button';
+  quote.dataset.jump = target.id;
+  if (author) quote.style.setProperty('--qc', AVATAR_COLORS[author.id % AVATAR_COLORS.length]);
+  quote.append(el('b', '', author ? (author.id === state.userId ? 'You' : author.displayName) : 'Message'),
+    el('span', '', target.missing ? 'Original message is not loaded' : target.content));
+  quote.setAttribute('aria-label', `Reply to ${author ? author.displayName : 'a message'}: ${target.missing ? '' : target.content}. Show the original`);
+  return quote;
+}
+
 function rowElement(rec, prev) {
   const { msg } = rec;
-  const author = msg.author || userById(msg.userId);
-  const li = el('li', `m ${rec.status}`);
+  const author = authorOf(msg);
+  const mine = msg.userId === state.userId;
+  const li = el('li', `m ${rec.status}${mine ? ' mine' : ''}`);
   li.dataset.sid = msg.streamId;
   li.tabIndex = 0;
   const sameAuthor = prev && prev.msg.userId === msg.userId
     && dayKey(msgTime(prev.msg)) === dayKey(msgTime(msg))
     && new Date(msgTime(msg)) - new Date(msgTime(prev.msg)) < 5 * 60 * 1000;
   if (sameAuthor) li.classList.add('cont');
-  if (msg.userId === state.userId) li.classList.add('mine');
   if (state.selected === msg.streamId) {
     li.classList.add('selected');
     li.setAttribute('aria-current', 'true');
   }
 
-  const head = el('div', 'm-head');
-  head.append(el('span', 'm-author', author ? author.displayName : `User ${msg.userId}`));
-  if (author) head.append(el('span', 'm-handle', `@${author.username}`));
-  if (msg.userId === state.userId) head.append(el('span', 'm-you', 'you'));
+  const bubble = el('div', 'bubble');
+  if (author) bubble.style.setProperty('--c', AVATAR_COLORS[author.id % AVATAR_COLORS.length]);
+  if (!mine && !sameAuthor) {
+    const head = el('div', 'm-head');
+    head.append(el('span', 'm-author', author ? author.displayName : `User ${msg.userId}`));
+    if (author) head.append(el('span', 'm-handle', `@${author.username}`));
+    bubble.append(head);
+  }
+  const target = replyTarget(msg);
+  if (target) bubble.append(quoteElement(target));
 
-  const side = el('div', 'm-side');
   const label = rec.status === 'stored' ? 'stored in PostgreSQL' : rec.status === 'queued' ? 'queued in the Redis Stream' : 'not stored (dead-letter)';
+  const meta = el('span', 'm-meta');
   const time = el('time', '', formatTime(msgTime(msg)));
   time.dateTime = msgTime(msg);
   time.title = new Date(msgTime(msg)).toLocaleString();
-  const status = icon(rec.status === 'stored' ? 'check' : rec.status === 'queued' ? 'clock' : 'x');
-  side.title = label;
-  side.append(time, status);
-  li.setAttribute('aria-label', `${author ? author.displayName : 'User'}, ${formatTime(msgTime(msg))}: ${msg.content} (${label})`);
+  meta.title = label;
+  meta.append(time, icon(rec.status === 'stored' ? 'check' : rec.status === 'queued' ? 'clock' : 'x'));
+  const body = el('div', 'm-body', msg.content);
+  body.append(meta);
+  bubble.append(body);
 
-  li.append(avatar(author), head, el('div', 'm-body', msg.content), side);
+  const who = mine ? 'You' : (author ? author.displayName : 'User');
+  li.setAttribute('aria-label', `${who}, ${formatTime(msgTime(msg))}${target ? ', reply' : ''}: ${msg.content} (${label})`);
+
   if (rec.status === 'failed') {
     const note = el('div', 'm-note');
     note.append(el('span', '', `Not stored · ${rec.error || 'processing failed'}`));
-    if (msg.userId === state.userId && isMember()) {
+    if (mine && isMember()) {
       const retry = el('button', 'retry', 'Try again');
       retry.type = 'button';
       retry.setAttribute('aria-label', 'Send this message again');
       retry.addEventListener('click', (e) => { e.stopPropagation(); retryMessage(msg.streamId); });
       note.append(retry);
     }
-    li.append(note);
+    bubble.append(note);
+  }
+
+  if (!mine) li.append(avatar(author));
+  li.append(bubble);
+  if (rec.status === 'stored' && isMember()) {
+    const reply = el('button', 'icon-btn m-reply');
+    reply.type = 'button';
+    reply.dataset.reply = msg.streamId;
+    reply.tabIndex = -1;
+    reply.setAttribute('aria-label', `Reply to ${who}`);
+    reply.title = 'Reply (R)';
+    reply.append(icon('reply'));
+    li.append(reply);
   }
   return li;
+}
+
+// Re-draws the rows without moving the scroll position (after joining or leaving).
+function refreshRows() {
+  const feed = $('feed');
+  const top = feed.scrollTop;
+  renderFeed();
+  feed.scrollTop = top;
 }
 
 function renderFeed() {
@@ -847,13 +1046,19 @@ function selectMessage(streamId) {
 }
 
 $('feed').addEventListener('click', (e) => {
-  const row = e.target.closest('.m');
-  if (row) selectMessage(row.dataset.sid);
+  const reply = e.target.closest('[data-reply]');
+  if (reply) { startReply(reply.dataset.reply); return; }
+  const quote = e.target.closest('[data-jump]');
+  if (quote) { jumpToMessage(Number(quote.dataset.jump)); return; }
+  const bubble = e.target.closest('.bubble');
+  if (bubble) selectMessage(bubble.closest('.m').dataset.sid);
 });
 $('feed').addEventListener('keydown', (e) => {
   const row = e.target.closest('.m');
   if (!row) return;
+  if (e.target !== row) return; // keys inside a quote or button act on that control
   if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectMessage(row.dataset.sid); }
+  if ((e.key === 'r' || e.key === 'R') && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); startReply(row.dataset.sid); }
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault();
     const rows = [...$('feed').querySelectorAll('.m')];
@@ -861,6 +1066,44 @@ $('feed').addEventListener('keydown', (e) => {
     if (next) next.focus();
   }
 });
+
+// ---------- replies ----------
+function startReply(streamId) {
+  const rec = state.recs.get(streamId);
+  if (!rec) return;
+  if (!isMember()) { toast('Join the room to reply'); return; }
+  if (rec.status !== 'stored' || !rec.msg.id) { toast('You can reply once the message is stored'); return; }
+  state.replyTo = rec.msg;
+  const author = authorOf(rec.msg);
+  const bar = $('reply-bar');
+  bar.style.setProperty('--qc', author ? AVATAR_COLORS[author.id % AVATAR_COLORS.length] : 'var(--signal)');
+  $('reply-who').textContent = `Replying to ${author ? (author.id === state.userId ? 'yourself' : author.displayName) : 'a message'}`;
+  $('reply-quote').textContent = rec.msg.content;
+  bar.hidden = false;
+  closeSheet();
+  input.focus();
+}
+
+function cancelReply({ focus = true } = {}) {
+  if (!state.replyTo && $('reply-bar').hidden) return;
+  state.replyTo = null;
+  $('reply-bar').hidden = true;
+  if (focus && !$('composer').hidden) input.focus();
+}
+$('reply-cancel').addEventListener('click', () => cancelReply());
+
+// Scrolls to the answered message and highlights it for a moment.
+function jumpToMessage(id) {
+  let sid = null;
+  for (const [key, rec] of state.recs) if (rec.msg.id === id) sid = key;
+  const row = sid && document.querySelector(`.m[data-sid="${sid}"]`);
+  if (!row) { toast('The original message is older than the loaded history'); return; }
+  row.scrollIntoView({ block: 'center', behavior: reducedMotion() ? 'auto' : 'smooth' });
+  row.classList.remove('flash');
+  void row.offsetWidth; // restart the animation
+  row.classList.add('flash');
+  row.focus({ preventScroll: true });
+}
 
 // Adds a stored message, or turns this tab's "queued" message into "stored".
 // source: 'sse' (pushed by the server), 'poll' (status check / gap fill) or 'sync' (silent).
@@ -879,9 +1122,12 @@ function showStoredMessage(msg, source = 'sync') {
     if (source === 'sync') return;
     const row = document.querySelector(`.m[data-sid="${msg.streamId}"]`);
     if (row) row.classList.add('arrived');
-    if (document.hidden && msg.userId !== state.userId) {
-      state.titleUnread += 1;
-      updateTitle();
+    if (msg.userId !== state.userId) {
+      if (document.hidden) {
+        state.titleUnread += 1;
+        updateTitle();
+      }
+      if (document.hidden || !document.hasFocus()) playChime();
     }
   }
   fire(['read', 'insert', 'sse'], 'ok');
@@ -906,7 +1152,7 @@ function retryMessage(streamId) {
   if (!rec || rec.status !== 'failed') return;
   removeRecord(streamId);
   log('info', ['sending again: ', { b: streamId }]);
-  sendMessage(rec.msg.content);
+  sendMessage(rec.msg.content, rec.msg.replyToId ? replyTarget(rec.msg) : null);
 }
 
 // ---------- inspector ----------
@@ -925,7 +1171,8 @@ function shortcutsHelp() {
   box.append(el('strong', '', 'Keyboard shortcuts'));
   const dl = el('dl');
   [[['/'], 'write a message'], [['Esc'], 'close the inspector'], [['↑', '↓'], 'move between messages'],
-    [['Alt', '↑/↓'], 'previous / next room'], [['Enter'], 'send · Shift+Enter for a new line']].forEach(([keys, what]) => {
+    [['Alt', '↑/↓'], 'previous / next room'], [['R'], 'reply to the focused message'], [['W'], 'wide chat on / off'],
+    [['Enter'], 'send · Shift+Enter for a new line']].forEach(([keys, what]) => {
     const dt = el('dt');
     keys.forEach((k, i) => { if (i) dt.append(' '); dt.append(kbd(k)); });
     dl.append(dt, el('dd', '', what));
@@ -1152,7 +1399,7 @@ function renderComposerHint() {
 }
 
 // Publishes one message. Returns true when the API accepted it (202).
-async function sendMessage(content) {
+async function sendMessage(content, replyTo = null) {
   if (!state.room || !isMember() || state.sending) return false;
   state.sending = true;
   const btn = $('send-btn');
@@ -1161,7 +1408,10 @@ async function sendMessage(content) {
   const roomId = state.room.id;
   const startedAt = performance.now();
   try {
-    const queued = await api('POST', `/api/rooms/${roomId}/messages`, { userId: state.userId, content });
+    const body = { userId: state.userId, content };
+    if (replyTo && replyTo.id && !replyTo.missing) body.replyToId = replyTo.id;
+    const queued = await api('POST', `/api/rooms/${roomId}/messages`, body);
+    if (body.replyToId) queued.replyTo = replyTo; // show the quote while the message is queued
     fire(['post']);
     log('xadd', ['202 Accepted · ', { b: queued.streamId }]);
     // Show the message right away as "queued"; SSE turns it into "stored".
@@ -1171,7 +1421,7 @@ async function sendMessage(content) {
     setTimeout(refreshStreamInfo, 600);
     return true;
   } catch (err) {
-    toast(`Not sent: ${err.message}`, 'error', { label: 'Try again', run: () => sendMessage(content) });
+    toast(`Not sent: ${err.message}`, 'error', { label: 'Try again', run: () => sendMessage(content, replyTo) });
     return false;
   } finally {
     state.sending = false;
@@ -1185,7 +1435,9 @@ $('composer').addEventListener('submit', async (e) => {
   const content = input.value;
   if (!content.trim() || state.sending) return;
   const roomId = state.room.id;
-  const sent = await sendMessage(content);
+  const replyTo = state.replyTo;
+  const sent = await sendMessage(content, replyTo);
+  if (sent && state.replyTo === replyTo) cancelReply({ focus: false });
   // Clear the input only if it still holds the text that was sent in the same room;
   // a new text typed while the request was on its way is kept.
   if (sent && state.room && state.room.id === roomId && input.value === content) {
@@ -1205,8 +1457,14 @@ document.addEventListener('keydown', (e) => {
     else if (!$('join-bar').hidden) $('join-btn').focus();
     return;
   }
+  if ((e.key === 'w' || e.key === 'W') && !typing && !e.ctrlKey && !e.metaKey && !e.altKey && !e.target.closest('.m')) {
+    e.preventDefault();
+    setWide(!state.wide);
+    return;
+  }
   if (e.key === 'Escape') {
     if (document.body.classList.contains('sheet-open')) closeSheet();
+    else if (state.replyTo) cancelReply();
     else if (state.selected) {
       const sid = state.selected;
       selectMessage(null);
@@ -1224,6 +1482,8 @@ document.addEventListener('keydown', (e) => {
 // ---------- start ----------
 (async function init() {
   resetLog();
+  setWide(store.get('localStorage', 'chat.wide') === '1');
+  setSound(store.get('localStorage', 'chat.sound') !== '0');
   renderInspector();
   renderComposerHint();
   setSse('idle');

@@ -7,6 +7,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap">
+  <link rel="icon" href="/img/favicon.svg" type="image/svg+xml" id="favicon">
+  <meta name="theme-color" content="#171614">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -39,40 +41,49 @@
 
   <!-- ============ live pipeline: the architecture as the interface ============ -->
   <section class="pipeline" id="pipeline" aria-label="Message pipeline (live)">
-    <div class="node" data-node="tab">
-      <span class="node-k">browser</span>
-      <span class="node-title" id="pl-tab">this tab</span>
-      <span class="node-v" id="pl-sse">connecting…</span>
+    <div class="line" id="line">
+      <span class="track" aria-hidden="true"></span>
+      <div class="station" data-node="tab">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="node-k">browser</span>
+        <span class="node-title" id="pl-tab">this tab</span>
+        <span class="node-v" id="pl-sse">connecting…</span>
+        <span class="cmd" data-edge="post" title="The API writes the message to the stream (XADD) and answers 202 Accepted">POST · XADD</span>
+      </div>
+      <div class="station" data-node="stream">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="node-k">redis stream</span>
+        <span class="node-title" data-k="stream">chat:messages</span>
+        <span class="node-v"><b data-k="length">–</b> entries</span>
+        <span class="cmd" data-edge="read" title="The consumer group reads new entries">XREADGROUP</span>
+      </div>
+      <div class="station" data-node="group">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="node-k">consumer group</span>
+        <span class="node-title" data-k="group">–</span>
+        <span class="node-v"><b data-k="pending">–</b> pending · <b data-k="consumers">–</b> consumer</span>
+        <span class="cmd" data-edge="insert" title="The message is stored in PostgreSQL, then acknowledged in Redis (XACK)">INSERT → XACK</span>
+      </div>
+      <div class="station" data-node="pg">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="node-k">postgresql</span>
+        <span class="node-title">messages</span>
+        <span class="node-v"><b id="pl-rows">–</b> in this room</span>
+        <span class="cmd" data-edge="sse" title="After the insert the server pushes the stored message to every open tab (Server-Sent Events)">saved → SSE</span>
+      </div>
+      <div class="station" data-node="clients">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="node-k">browsers</span>
+        <span class="node-title" id="pl-room">–</span>
+        <span class="node-v">live update</span>
+      </div>
     </div>
-    <div class="edge" data-edge="post"><span class="edge-label">POST → 202</span></div>
-    <div class="node" data-node="stream">
-      <span class="node-k">redis stream</span>
-      <span class="node-title" data-k="stream">chat:messages</span>
-      <span class="node-v"><b data-k="length">–</b> entries</span>
-    </div>
-    <div class="edge" data-edge="read"><span class="edge-label">XREADGROUP</span></div>
-    <div class="node" data-node="group">
-      <span class="node-k">consumer group</span>
-      <span class="node-title" data-k="group">–</span>
-      <span class="node-v"><b data-k="pending">–</b> pending · <b data-k="consumers">–</b> consumer</span>
-    </div>
-    <div class="edge" data-edge="insert"><span class="edge-label">INSERT · XACK</span></div>
-    <div class="node" data-node="pg">
-      <span class="node-k">postgresql</span>
-      <span class="node-title">messages</span>
-      <span class="node-v"><b id="pl-rows">–</b> in this room</span>
-    </div>
-    <div class="edge" data-edge="sse"><span class="edge-label">SSE push</span></div>
-    <div class="node" data-node="clients">
-      <span class="node-k">browsers</span>
-      <span class="node-title" id="pl-room">–</span>
-      <span class="node-v">live update</span>
-    </div>
-
-    <div class="drop" aria-hidden="true"><div class="edge edge-down" data-edge="dead"></div></div>
-    <div class="node node-dead" data-node="dead">
-      <span class="node-k">dead-letter</span>
-      <span class="node-v"><b data-k="dead">–</b> entries</span>
+    <div class="spur">
+      <div class="station station-dead" data-node="dead" title="Invalid entries, or entries that could not be stored after 3 attempts">
+        <span class="dot" aria-hidden="true"></span>
+        <span class="node-k">dead-letter</span>
+        <span class="node-v"><b data-k="dead">–</b></span>
+      </div>
     </div>
   </section>
 
@@ -89,6 +100,13 @@
           <span class="muted" id="room-members"></span>
           <button class="text-btn" id="leave-btn" type="button" hidden>Leave room</button>
           <button class="text-btn details-btn" id="details-btn" type="button" aria-controls="side" aria-expanded="false">Details</button>
+          <span class="bar-sep" aria-hidden="true"></span>
+          <button class="icon-btn" id="sound-btn" type="button" aria-pressed="true" aria-label="Sound for new messages" title="Sound for new messages while this tab is in the background">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 6h2.5l3.5-3v10l-3.5-3H2.5z"/><path class="sound-on" d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.8a6 6 0 0 1 0 8.4"/><path class="sound-off" d="M11 6l4 4M15 6l-4 4"/></svg>
+          </button>
+          <button class="icon-btn" id="wide-btn" type="button" aria-pressed="false" aria-label="Wide chat" title="Wide chat: hide the pipeline and the details panel (W)">
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path class="wide-on" d="M6 2H2v4M10 2h4v4M6 14H2v-4M10 14h4v-4"/><path class="wide-off" d="M2 6h4V2M14 6h-4V2M2 10h4v4M14 10h-4v4"/></svg>
+          </button>
         </div>
       </header>
 
@@ -108,6 +126,17 @@
       <div class="join-bar" id="join-bar" hidden>
         <p id="join-text"></p>
         <button id="join-btn" type="button">Join room</button>
+      </div>
+
+      <div class="reply-bar" id="reply-bar" hidden>
+        <span class="reply-mark" aria-hidden="true"></span>
+        <div class="reply-text">
+          <span class="reply-who" id="reply-who"></span>
+          <span class="reply-quote" id="reply-quote"></span>
+        </div>
+        <button class="icon-btn" id="reply-cancel" type="button" aria-label="Cancel reply" title="Cancel reply (Esc)">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
       </div>
 
       <form class="composer" id="composer" novalidate hidden>
