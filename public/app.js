@@ -13,6 +13,7 @@ const state = {
   userId: null, // the user of THIS tab (sessionStorage), so two tabs can be two people
   room: null, // currently opened room (with members)
   events: null, // EventSource for the open room
+  sseMode: 'idle', // idle | live | polling
   pollTimer: null,
   openSeq: 0, // increases on every room click; only the latest click is applied
   roomToken: 0, // increases when another room is shown; late answers for an older room are ignored
@@ -21,6 +22,10 @@ const state = {
   order: [], // streamIds in display order
   selected: null, // streamId shown in the inspector
   unseenLog: 0,
+  newBelow: 0, // new messages that arrived while the user was scrolled up
+  titleUnread: 0, // messages from others while this tab was in the background
+  health: { api: 'up', database: 'up', redis: 'up' },
+  bannerAction: null,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -32,6 +37,9 @@ const ICONS = {
   copy: '<rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M3 10.5V3.5a1 1 0 0 1 1-1h6.5"/>',
 };
 const AVATAR_COLORS = ['#e8590c', '#2b6cb0', '#1f7a4a', '#b7791f', '#a3355f', '#0f766e', '#6b665d'];
+const coarsePointer = window.matchMedia('(pointer: coarse)').matches;
+const smallScreen = () => window.matchMedia('(max-width: 860px)').matches;
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 // ---------- small helpers ----------
 function el(tag, className, text) {
@@ -49,6 +57,8 @@ function icon(name) {
   return svg;
 }
 
+function kbd(text) { return el('kbd', '', text); }
+
 function avatar(user) {
   const node = el('span', 'avatar');
   if (!user) { node.textContent = '?'; return node; }
@@ -56,6 +66,10 @@ function avatar(user) {
   node.textContent = words.slice(0, 2).map((w) => w[0]).join('').toLocaleUpperCase();
   node.style.setProperty('--c', AVATAR_COLORS[user.id % AVATAR_COLORS.length]);
   return node;
+}
+
+class ApiError extends Error {
+  constructor(message, status) { super(message); this.status = status; }
 }
 
 async function api(method, url, body) {
@@ -69,15 +83,23 @@ async function api(method, url, body) {
   if (!res.ok && res.status !== 202) {
     const err = json.error || {};
     const detail = err.details ? ` (${err.details.map((d) => d.message).join('; ')})` : '';
-    throw new Error(`${err.message || res.statusText}${detail}`);
+    throw new ApiError(`${err.message || res.statusText}${detail}`, res.status);
   }
   return json.data !== undefined ? json.data : json;
 }
 
-function toast(text, type = 'info') {
-  const node = el('div', `toast ${type}`, text);
+// Toasts never take focus; an optional action (Undo, Try again) stays a little longer.
+function toast(text, type = 'info', action = null) {
+  const node = el('div', `toast ${type}`);
+  node.append(el('span', '', text));
+  if (action) {
+    const btn = el('button', '', action.label);
+    btn.type = 'button';
+    btn.addEventListener('click', () => { node.remove(); action.run(); });
+    node.append(btn);
+  }
   $('toasts').appendChild(node);
-  setTimeout(() => node.remove(), 5000);
+  setTimeout(() => node.remove(), action ? 8000 : 4500);
 }
 
 const store = {
@@ -85,16 +107,34 @@ const store = {
   set(area, key, value) { try { window[area].setItem(key, value); } catch { /* storage not available */ } },
 };
 
+const msgTime = (msg) => msg.sentAt || msg.createdAt;
 function formatTime(iso) {
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 function formatClock(iso) {
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 }
+const dayKey = (iso) => new Date(iso).toDateString();
+function dayLabel(iso) {
+  const d = new Date(iso);
+  const today = new Date();
+  const yesterday = new Date(Date.now() - 86400000);
+  if (d.toDateString() === today.toDateString()) return 'Today';
+  if (d.toDateString() === yesterday.toDateString()) return 'Yesterday';
+  return d.toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' });
+}
 
 const userById = (id) => state.users.find((u) => u.id === id) || null;
 const me = () => userById(state.userId);
 const isMember = () => Boolean(state.room && state.userId && state.room.members.some((m) => m.id === state.userId));
+
+function updateTitle() {
+  const base = state.room ? `#${state.room.name} · Live Chat` : 'Live Chat · Group 10';
+  document.title = state.titleUnread ? `(${state.titleUnread}) ${base}` : base;
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) { state.titleUnread = 0; updateTitle(); }
+});
 
 // ---------- event log ----------
 function log(tag, parts) {
@@ -121,7 +161,7 @@ function resetLog() {
   $('log').replaceChildren(el('li', 'idle', 'Nothing yet. Send a message and its XADD, SSE and status events appear here.'));
 }
 
-// ---------- side panel tabs ----------
+// ---------- side panel: tabs and (on small screens) bottom sheet ----------
 function selectTab(name) {
   const tabs = { inspect: [$('tab-inspect'), $('panel-inspect')], log: [$('tab-log'), $('panel-log')] };
   for (const [key, [tab, panel]] of Object.entries(tabs)) {
@@ -145,6 +185,24 @@ document.querySelector('.side-tabs').addEventListener('keydown', (e) => {
   $(next === 'log' ? 'tab-log' : 'tab-inspect').focus();
 });
 $('clear-log').addEventListener('click', resetLog);
+
+function openSheet() {
+  if (!smallScreen()) return;
+  document.body.classList.add('sheet-open');
+  $('details-btn').setAttribute('aria-expanded', 'true');
+  $('side-close').focus();
+}
+function closeSheet() {
+  if (!document.body.classList.contains('sheet-open')) return;
+  document.body.classList.remove('sheet-open');
+  $('details-btn').setAttribute('aria-expanded', 'false');
+  $('details-btn').focus();
+}
+$('details-btn').addEventListener('click', openSheet);
+$('side-close').addEventListener('click', closeSheet);
+document.addEventListener('click', (e) => {
+  if (e.target === document.body && document.body.classList.contains('sheet-open')) closeSheet();
+});
 
 // ---------- pipeline band ----------
 const NEXT_NODE = { post: 'stream', read: 'group', insert: 'pg', sse: 'clients', dead: 'dead' };
@@ -178,9 +236,11 @@ function setPipeline(key, value) {
 }
 
 function setSse(mode) {
+  state.sseMode = mode;
   const node = $('pl-sse');
   node.className = `node-v ${mode}`;
   node.textContent = mode === 'live' ? 'SSE connected' : mode === 'polling' ? 'polling every 4 s' : 'not connected';
+  updateBanner();
 }
 
 function renderPipelineContext() {
@@ -215,9 +275,89 @@ async function refreshHealth() {
     const res = await fetch('/api/health');
     services = (await res.json()).services;
   } catch { /* API unreachable */ }
+  state.health = services;
   document.querySelectorAll('#health li').forEach((li) => {
     li.className = services[li.dataset.service] === 'up' ? 'up' : 'down';
   });
+  updateBanner();
+}
+
+// ---------- status banner: offline, services down, live connection lost ----------
+function updateBanner() {
+  let tone = null;
+  let text = '';
+  let action = null;
+  const down = [];
+  if (state.health.api !== 'up') down.push('the API');
+  if (state.health.database !== 'up') down.push('PostgreSQL');
+  if (state.health.redis !== 'up') down.push('Redis');
+
+  if (!navigator.onLine) {
+    tone = 'bad';
+    text = 'You are offline. Sending is paused until the connection is back.';
+  } else if (down.length) {
+    tone = 'bad';
+    text = `${down.join(' and ')} ${down.length > 1 ? 'are' : 'is'} not reachable. New messages may not be delivered.`;
+    action = { label: 'Check again', run: refreshHealth };
+  } else if (state.room && state.sseMode === 'polling') {
+    tone = 'warn';
+    text = 'Live connection lost. New messages are checked every 4 seconds.';
+    action = { label: 'Reconnect', run: () => subscribe(state.room.id, state.roomToken) };
+  }
+
+  const banner = $('banner');
+  banner.hidden = !tone;
+  if (!tone) return;
+  banner.dataset.tone = tone;
+  $('banner-text').textContent = text;
+  state.bannerAction = action;
+  $('banner-action').hidden = !action;
+  if (action) $('banner-action').textContent = action.label;
+}
+$('banner-action').addEventListener('click', () => { if (state.bannerAction) state.bannerAction.run(); });
+window.addEventListener('online', () => { updateBanner(); updateSendState(); refreshHealth(); });
+window.addEventListener('offline', () => { updateBanner(); updateSendState(); });
+
+// ---------- form validation (on blur, and again on submit) ----------
+const RULES = {
+  'reg-username': (v) => (!v ? 'Enter a username.'
+    : !/^[a-zA-Z0-9_]+$/.test(v) ? 'Use only letters, digits and _ (no spaces).'
+      : v.length < 3 ? 'Use at least 3 characters.' : null),
+  'reg-display': (v) => (!v.trim() ? 'Enter a display name.' : null),
+  'room-name': (v) => (v.trim().length < 3 ? 'Use at least 3 characters.'
+    : state.rooms.some((r) => r.name.toLowerCase() === v.trim().toLowerCase()) ? 'A room with this name already exists.' : null),
+  'room-desc-input': (v) => (v.length > 200 ? 'Use at most 200 characters.' : null),
+};
+
+function setFieldError(id, message) {
+  const input = $(id);
+  const hint = $(input.getAttribute('aria-describedby'));
+  input.setAttribute('aria-invalid', message ? 'true' : 'false');
+  hint.textContent = message || hint.dataset.hint;
+  hint.classList.toggle('error', Boolean(message));
+}
+
+function validateField(id) {
+  const message = RULES[id]($(id).value);
+  setFieldError(id, message);
+  return !message;
+}
+
+function validateForm(ids) {
+  const invalid = ids.filter((id) => !validateField(id));
+  if (invalid.length) $(invalid[0]).focus();
+  return invalid.length === 0;
+}
+
+function resetFields(ids) {
+  ids.forEach((id) => setFieldError(id, null));
+}
+
+for (const id of Object.keys(RULES)) {
+  const input = $(id);
+  input.addEventListener('blur', () => { if (input.value) validateField(id); });
+  // once a field shows an error, re-check while typing so the error disappears as soon as it is fixed
+  input.addEventListener('input', () => { if (input.getAttribute('aria-invalid') === 'true') validateField(id); });
 }
 
 // ---------- identity (per tab) ----------
@@ -255,7 +395,8 @@ function renderWhoList() {
     const pick = el('button', 'who-pick');
     pick.type = 'button';
     if (user.id === state.userId) pick.setAttribute('aria-current', 'true');
-    pick.append(avatar(user), el('span', '', user.displayName), el('span', 'h', user.id === last && user.id !== state.userId ? `@${user.username} · last used` : `@${user.username}`));
+    pick.append(avatar(user), el('span', '', user.displayName),
+      el('span', 'h', user.id === last && user.id !== state.userId ? `@${user.username} · last used` : `@${user.username}`));
     pick.addEventListener('click', () => {
       setIdentity(user.id);
       $('who-dialog').close();
@@ -274,13 +415,20 @@ function renderWhoList() {
 function openWho() {
   renderWhoList();
   $('register-error').hidden = true;
+  resetFields(['reg-username', 'reg-display']);
   if (!$('who-dialog').open) $('who-dialog').showModal();
+  const current = $('who-list').querySelector('[aria-current="true"]') || $('who-list').querySelector('.who-pick');
+  if (current) current.focus();
 }
 $('me-btn').addEventListener('click', openWho);
 
 $('register-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const error = $('register-error');
+  error.hidden = true;
+  if (!validateForm(['reg-username', 'reg-display'])) return;
+  const btn = e.target.querySelector('button[type="submit"]');
+  btn.disabled = true;
   try {
     const user = await api('POST', '/api/users', {
       username: $('reg-username').value.trim(),
@@ -288,14 +436,20 @@ $('register-form').addEventListener('submit', async (e) => {
     });
     await loadUsers();
     e.target.reset();
-    error.hidden = true;
     setIdentity(user.id);
     $('who-dialog').close();
     log('info', ['user created ', { b: `@${user.username}` }]);
     toast(`Welcome, ${user.displayName}!`, 'success');
   } catch (err) {
-    error.textContent = err.message;
-    error.hidden = false;
+    if (err.status === 409) {
+      setFieldError('reg-username', 'This username is taken. Try another one.');
+      $('reg-username').focus();
+    } else {
+      error.textContent = err.message;
+      error.hidden = false;
+    }
+  } finally {
+    btn.disabled = false;
   }
 });
 
@@ -322,12 +476,20 @@ async function loadRooms() {
     const on = Boolean(state.room && state.room.id === room.id);
     tab.setAttribute('aria-selected', String(on));
     tab.tabIndex = on || (!state.room && room === state.rooms[0]) ? 0 : -1;
-    const n = el('span', 'n', String(room.memberCount));
-    n.title = `${room.memberCount} member${room.memberCount === 1 ? '' : 's'}`;
-    tab.append(el('span', 'hash', '#'), document.createTextNode(room.name), n);
+    const members = `${room.memberCount} member${room.memberCount === 1 ? '' : 's'}`;
+    tab.setAttribute('aria-label', `${room.name}, ${members}`);
+    tab.title = room.description ? `${room.description} · ${members}` : members;
+    tab.append(el('span', 'hash', '#'), document.createTextNode(room.name), el('span', 'n', String(room.memberCount)));
     tab.addEventListener('click', () => openRoom(room.id));
     tabs.appendChild(tab);
   }
+}
+
+function switchRoomBy(step) {
+  if (!state.rooms.length) return;
+  const i = state.rooms.findIndex((r) => state.room && r.id === state.room.id);
+  const next = state.rooms[(i + step + state.rooms.length) % state.rooms.length];
+  openRoom(next.id);
 }
 
 $('room-tabs').addEventListener('keydown', (e) => {
@@ -351,12 +513,18 @@ function markActiveTab() {
 $('new-room-btn').addEventListener('click', () => {
   if (!state.userId) { toast('Choose who you are first', 'error'); openWho(); return; }
   $('room-error').hidden = true;
+  resetFields(['room-name', 'room-desc-input']);
   $('room-dialog').showModal();
+  $('room-name').focus();
 });
 
 $('room-form').addEventListener('submit', async (e) => {
   e.preventDefault();
   const error = $('room-error');
+  error.hidden = true;
+  if (!validateForm(['room-name', 'room-desc-input'])) return;
+  const btn = e.target.querySelector('button[type="submit"]');
+  btn.disabled = true;
   try {
     const room = await api('POST', '/api/rooms', {
       name: $('room-name').value.trim(),
@@ -364,23 +532,44 @@ $('room-form').addEventListener('submit', async (e) => {
       createdBy: state.userId,
     });
     e.target.reset();
-    error.hidden = true;
     $('room-dialog').close();
     await loadRooms();
     await openRoom(room.id);
     log('info', ['room created ', { b: `#${room.name}` }]);
     toast(`Room #${room.name} created`, 'success');
   } catch (err) {
-    error.textContent = err.message;
-    error.hidden = false;
+    if (err.status === 409) {
+      setFieldError('room-name', 'A room with this name already exists.');
+      $('room-name').focus();
+    } else {
+      error.textContent = err.message;
+      error.hidden = false;
+    }
+  } finally {
+    btn.disabled = false;
   }
 });
+
+function showSkeleton() {
+  const feed = $('feed');
+  feed.replaceChildren();
+  for (let i = 0; i < 4; i += 1) {
+    const li = el('li', 'skel');
+    li.setAttribute('aria-hidden', 'true');
+    li.append(el('i', 'a'), el('i', 'l1'), el('i', 'l2'));
+    feed.appendChild(li);
+  }
+}
 
 // Opening a room loads its details and history and subscribes to its live events.
 // Only the latest click is applied, so rooms never mix. The current room (and its
 // live connection) is replaced only when the new room has loaded.
 async function openRoom(roomId) {
   const seq = ++state.openSeq;
+  const feed = $('feed');
+  feed.setAttribute('aria-busy', 'true');
+  // a skeleton only for slow loads, so fast switches do not flash
+  const skeletonTimer = !state.room || state.room.id !== roomId ? setTimeout(showSkeleton, 250) : null;
   let room;
   let messages;
   try {
@@ -389,13 +578,22 @@ async function openRoom(roomId) {
       api('GET', `/api/rooms/${roomId}/messages?limit=100`),
     ]);
   } catch (err) {
-    if (seq === state.openSeq) toast(err.message, 'error');
+    clearTimeout(skeletonTimer);
+    if (seq === state.openSeq) {
+      feed.removeAttribute('aria-busy');
+      renderFeed(); // keep showing the current room
+      toast(`Could not open the room: ${err.message}`, 'error', { label: 'Try again', run: () => openRoom(roomId) });
+    }
     return;
   }
+  clearTimeout(skeletonTimer);
   if (seq !== state.openSeq) return; // another room was clicked in the meantime
+  feed.removeAttribute('aria-busy');
   const token = ++state.roomToken;
   state.room = room;
   state.selected = null;
+  state.newBelow = 0;
+  $('jump-btn').hidden = true;
   store.set('sessionStorage', 'chat.room', room.id);
   markActiveTab();
   setRecords(messages);
@@ -403,6 +601,8 @@ async function openRoom(roomId) {
   renderFeed();
   renderInspector();
   renderPipelineContext();
+  restoreDraft();
+  updateTitle();
   subscribe(roomId, token); // closes the previous room's connection
 }
 
@@ -435,38 +635,44 @@ function renderRoomBar() {
     $('join-btn').textContent = user ? `Join #${room.name}` : 'Choose user';
   }
   if (member) $('message-input').placeholder = `Message #${room.name}`;
+  updateSendState();
 }
 
-$('join-btn').addEventListener('click', async () => {
-  if (!state.userId) return openWho();
+async function joinRoom(roomId) {
   try {
-    const roomId = state.room.id;
-    const token = state.roomToken;
     await api('POST', `/api/rooms/${roomId}/members`, { userId: state.userId });
     const room = await api('GET', `/api/rooms/${roomId}`);
     loadRooms().then(markActiveTab);
-    if (token !== state.roomToken) return; // the user opened another room meanwhile
+    if (!state.room || state.room.id !== room.id) return; // the user opened another room meanwhile
     state.room = room;
     renderRoomBar();
     $('message-input').focus();
     log('info', ['joined ', { b: `#${room.name}` }]);
+    toast(`You joined #${room.name}`, 'success');
   } catch (err) {
     toast(err.message, 'error');
   }
+}
+
+$('join-btn').addEventListener('click', () => {
+  if (!state.userId) return openWho();
+  return joinRoom(state.room.id);
 });
 
+// Leaving is easy to undo, so it needs no confirmation dialog.
 $('leave-btn').addEventListener('click', async () => {
   try {
     const roomId = state.room.id;
-    const token = state.roomToken;
     await api('DELETE', `/api/rooms/${roomId}/members/${state.userId}`);
     const room = await api('GET', `/api/rooms/${roomId}`);
     loadRooms().then(markActiveTab);
-    if (token !== state.roomToken) return;
-    state.room = room;
-    renderRoomBar();
+    if (state.room && state.room.id === room.id) {
+      state.room = room;
+      renderRoomBar();
+      $('join-btn').focus();
+    }
     log('info', ['left ', { b: `#${room.name}` }]);
-    toast(`You left #${room.name}`);
+    toast(`You left #${room.name}`, 'info', { label: 'Undo', run: () => joinRoom(roomId) });
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -482,21 +688,68 @@ function setRecords(messages) {
   }
 }
 
+function previousRecord(streamId) {
+  const i = state.order.indexOf(streamId);
+  return i > 0 ? state.recs.get(state.order[i - 1]) : null;
+}
+
+function dayDivider(iso) {
+  const li = el('li', 'day', dayLabel(iso));
+  li.setAttribute('role', 'separator');
+  return li;
+}
+
+function isNearBottom() {
+  const feed = $('feed');
+  return feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
+}
+
+function scrollFeedToBottom(smooth = false) {
+  const feed = $('feed');
+  feed.scrollTo({ top: feed.scrollHeight, behavior: smooth && !reducedMotion() ? 'smooth' : 'auto' });
+}
+
+function showJump() {
+  const n = state.newBelow;
+  $('jump-text').textContent = `${n} new message${n === 1 ? '' : 's'}`;
+  $('jump-btn').hidden = false;
+}
+
+$('jump-btn').addEventListener('click', () => scrollFeedToBottom(true));
+$('feed').addEventListener('scroll', () => {
+  if (state.newBelow && isNearBottom()) {
+    state.newBelow = 0;
+    $('jump-btn').hidden = true;
+  }
+}, { passive: true });
+
 function addRecord(rec) {
+  const prev = state.order.length ? state.recs.get(state.order[state.order.length - 1]) : null;
   state.recs.set(rec.msg.streamId, rec);
   state.order.push(rec.msg.streamId);
   const feed = $('feed');
   const empty = feed.querySelector('.feed-empty');
   if (empty) empty.remove();
-  const nearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 120;
-  feed.appendChild(rowElement(rec, previousRecord(rec.msg.streamId)));
-  if (nearBottom || rec.msg.userId === state.userId) feed.scrollTop = feed.scrollHeight;
+  const nearBottom = isNearBottom();
+  if (!prev || dayKey(msgTime(prev.msg)) !== dayKey(msgTime(rec.msg))) feed.appendChild(dayDivider(msgTime(rec.msg)));
+  feed.appendChild(rowElement(rec, prev));
+  const own = rec.msg.userId === state.userId;
+  if (nearBottom || own) {
+    scrollFeedToBottom();
+  } else {
+    state.newBelow += 1;
+    showJump();
+  }
   renderPipelineContext();
 }
 
-function previousRecord(streamId) {
-  const i = state.order.indexOf(streamId);
-  return i > 0 ? state.recs.get(state.order[i - 1]) : null;
+function removeRecord(streamId) {
+  state.recs.delete(streamId);
+  state.order = state.order.filter((id) => id !== streamId);
+  const row = document.querySelector(`.m[data-sid="${streamId}"]`);
+  if (row) row.remove();
+  if (state.selected === streamId) { state.selected = null; renderInspector(); }
+  renderPipelineContext();
 }
 
 function rowElement(rec, prev) {
@@ -506,10 +759,14 @@ function rowElement(rec, prev) {
   li.dataset.sid = msg.streamId;
   li.tabIndex = 0;
   const sameAuthor = prev && prev.msg.userId === msg.userId
-    && new Date(msg.sentAt || msg.createdAt) - new Date(prev.msg.sentAt || prev.msg.createdAt) < 5 * 60 * 1000;
+    && dayKey(msgTime(prev.msg)) === dayKey(msgTime(msg))
+    && new Date(msgTime(msg)) - new Date(msgTime(prev.msg)) < 5 * 60 * 1000;
   if (sameAuthor) li.classList.add('cont');
   if (msg.userId === state.userId) li.classList.add('mine');
-  if (state.selected === msg.streamId) li.classList.add('selected');
+  if (state.selected === msg.streamId) {
+    li.classList.add('selected');
+    li.setAttribute('aria-current', 'true');
+  }
 
   const head = el('div', 'm-head');
   head.append(el('span', 'm-author', author ? author.displayName : `User ${msg.userId}`));
@@ -518,12 +775,27 @@ function rowElement(rec, prev) {
 
   const side = el('div', 'm-side');
   const label = rec.status === 'stored' ? 'stored in PostgreSQL' : rec.status === 'queued' ? 'queued in the Redis Stream' : 'not stored (dead-letter)';
+  const time = el('time', '', formatTime(msgTime(msg)));
+  time.dateTime = msgTime(msg);
+  time.title = new Date(msgTime(msg)).toLocaleString();
+  const status = icon(rec.status === 'stored' ? 'check' : rec.status === 'queued' ? 'clock' : 'x');
   side.title = label;
-  side.append(el('span', '', formatTime(msg.sentAt || msg.createdAt)), icon(rec.status === 'stored' ? 'check' : rec.status === 'queued' ? 'clock' : 'x'));
-  li.setAttribute('aria-label', `${author ? author.displayName : 'User'}: ${msg.content} (${label})`);
+  side.append(time, status);
+  li.setAttribute('aria-label', `${author ? author.displayName : 'User'}, ${formatTime(msgTime(msg))}: ${msg.content} (${label})`);
 
   li.append(avatar(author), head, el('div', 'm-body', msg.content), side);
-  if (rec.status === 'failed') li.append(el('div', 'm-note', `not stored · ${rec.error || 'processing failed'}`));
+  if (rec.status === 'failed') {
+    const note = el('div', 'm-note');
+    note.append(el('span', '', `Not stored · ${rec.error || 'processing failed'}`));
+    if (msg.userId === state.userId && isMember()) {
+      const retry = el('button', 'retry', 'Try again');
+      retry.type = 'button';
+      retry.setAttribute('aria-label', 'Send this message again');
+      retry.addEventListener('click', (e) => { e.stopPropagation(); retryMessage(msg.streamId); });
+      note.append(retry);
+    }
+    li.append(note);
+  }
   return li;
 }
 
@@ -533,13 +805,15 @@ function renderFeed() {
   if (!state.room) return;
   if (!state.order.length) {
     const empty = el('li', 'feed-empty');
-    empty.append(el('strong', '', `#${state.room.name} is quiet`), 'The first message will travel the whole pipeline above.');
+    empty.append(el('strong', '', `#${state.room.name} is quiet`),
+      isMember() ? 'Write the first message. You will see it travel the whole pipeline above.' : 'No messages yet.');
     feed.appendChild(empty);
     return;
   }
   let prev = null;
   for (const sid of state.order) {
     const rec = state.recs.get(sid);
+    if (!prev || dayKey(msgTime(prev.msg)) !== dayKey(msgTime(rec.msg))) feed.appendChild(dayDivider(msgTime(rec.msg)));
     feed.appendChild(rowElement(rec, prev));
     prev = rec;
   }
@@ -552,16 +826,24 @@ function updateRow(streamId, { arrived = false } = {}) {
   if (!old || !rec) return;
   const node = rowElement(rec, previousRecord(streamId));
   if (arrived) node.classList.add('arrived');
+  const hadFocus = document.activeElement === old;
   old.replaceWith(node);
+  if (hadFocus) node.focus();
   renderPipelineContext();
   if (state.selected === streamId) renderInspector();
 }
 
 function selectMessage(streamId) {
-  state.selected = state.selected === streamId ? null : streamId;
-  document.querySelectorAll('.m').forEach((li) => li.classList.toggle('selected', li.dataset.sid === state.selected));
+  state.selected = streamId && state.selected !== streamId ? streamId : null;
+  document.querySelectorAll('.m').forEach((li) => {
+    const on = li.dataset.sid === state.selected;
+    li.classList.toggle('selected', on);
+    if (on) li.setAttribute('aria-current', 'true');
+    else li.removeAttribute('aria-current');
+  });
   renderInspector();
   selectTab('inspect');
+  if (state.selected) openSheet();
 }
 
 $('feed').addEventListener('click', (e) => {
@@ -570,7 +852,14 @@ $('feed').addEventListener('click', (e) => {
 });
 $('feed').addEventListener('keydown', (e) => {
   const row = e.target.closest('.m');
-  if (row && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); selectMessage(row.dataset.sid); }
+  if (!row) return;
+  if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); selectMessage(row.dataset.sid); }
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const rows = [...$('feed').querySelectorAll('.m')];
+    const next = rows[rows.indexOf(row) + (e.key === 'ArrowDown' ? 1 : -1)];
+    if (next) next.focus();
+  }
 });
 
 // Adds a stored message, or turns this tab's "queued" message into "stored".
@@ -590,6 +879,10 @@ function showStoredMessage(msg, source = 'sync') {
     if (source === 'sync') return;
     const row = document.querySelector(`.m[data-sid="${msg.streamId}"]`);
     if (row) row.classList.add('arrived');
+    if (document.hidden && msg.userId !== state.userId) {
+      state.titleUnread += 1;
+      updateTitle();
+    }
   }
   fire(['read', 'insert', 'sse'], 'ok');
   log(source === 'sync' ? 'sse' : source, ['stored ', { b: msg.streamId }, ` · ${who}`]);
@@ -604,7 +897,16 @@ function showFailedMessage(streamId, reason) {
   updateRow(streamId);
   fire(['read', 'dead'], 'bad');
   log('fail', ['dead-letter ', { b: streamId }, ` · ${rec.error}`]);
+  toast('A message could not be stored', 'error', { label: 'Try again', run: () => retryMessage(streamId) });
   refreshStreamInfo();
+}
+
+function retryMessage(streamId) {
+  const rec = state.recs.get(streamId);
+  if (!rec || rec.status !== 'failed') return;
+  removeRecord(streamId);
+  log('info', ['sending again: ', { b: streamId }]);
+  sendMessage(rec.msg.content);
 }
 
 // ---------- inspector ----------
@@ -618,6 +920,20 @@ function step(status, title, detail, time) {
   return li;
 }
 
+function shortcutsHelp() {
+  const box = el('div', 'shortcuts');
+  box.append(el('strong', '', 'Keyboard shortcuts'));
+  const dl = el('dl');
+  [[['/'], 'write a message'], [['Esc'], 'close the inspector'], [['↑', '↓'], 'move between messages'],
+    [['Alt', '↑/↓'], 'previous / next room'], [['Enter'], 'send · Shift+Enter for a new line']].forEach(([keys, what]) => {
+    const dt = el('dt');
+    keys.forEach((k, i) => { if (i) dt.append(' '); dt.append(kbd(k)); });
+    dl.append(dt, el('dd', '', what));
+  });
+  box.append(dl);
+  return box;
+}
+
 function renderInspector() {
   const panel = $('panel-inspect');
   panel.replaceChildren();
@@ -627,8 +943,9 @@ function renderInspector() {
     const list = el('ol');
     ['POST /api/rooms/:id/messages → 202', 'XADD to the Redis Stream', 'consumer group reads the entry', 'INSERT into PostgreSQL, XACK', 'SSE pushes it to every open tab']
       .forEach((t) => list.appendChild(el('li', '', t)));
-    empty.append(el('strong', '', 'Select a message'), 'Click any message to follow its trip through the system and check it with the API.', list);
+    empty.append(el('strong', '', 'Select a message'), `${coarsePointer ? 'Tap' : 'Click'} any message to follow its trip through the system and check it with the API.`, list);
     panel.appendChild(empty);
+    if (!coarsePointer) panel.appendChild(shortcutsHelp());
     return;
   }
 
@@ -645,19 +962,27 @@ function renderInspector() {
   copy.title = 'Copy streamId';
   copy.appendChild(icon('copy'));
   copy.addEventListener('click', () => {
-    navigator.clipboard.writeText(msg.streamId).then(() => toast('streamId copied', 'success'), () => toast('Could not copy', 'error'));
+    navigator.clipboard.writeText(msg.streamId).then(() => {
+      copy.replaceChildren(icon('check'));
+      copy.classList.add('copied');
+      copy.setAttribute('aria-label', 'Copied');
+      setTimeout(() => {
+        copy.replaceChildren(icon('copy'));
+        copy.classList.remove('copied');
+        copy.setAttribute('aria-label', 'Copy streamId');
+      }, 1600);
+    }, () => toast('Could not copy the streamId', 'error'));
   });
   sid.appendChild(copy);
   head.append(pill, sid);
 
   const quote = el('div', 'insp-msg', msg.content);
-  const meta = el('p', 'insp-meta', `${author ? author.displayName : `User ${msg.userId}`} · #${room ? room.name : msg.roomId} · ${new Date(msg.sentAt || msg.createdAt).toLocaleString()}`);
+  const meta = el('p', 'insp-meta', `${author ? author.displayName : `User ${msg.userId}`} · #${room ? room.name : msg.roomId} · ${new Date(msgTime(msg)).toLocaleString()}`);
 
   const steps = el('ol', 'steps');
-  const sent = formatClock(msg.sentAt || msg.createdAt);
   const stored = status === 'stored';
   steps.append(
-    step('done', `POST /api/rooms/${msg.roomId}/messages`, '202 Accepted, the API does not wait for the database', sent),
+    step('done', `POST /api/rooms/${msg.roomId}/messages`, '202 Accepted, the API does not wait for the database', formatClock(msgTime(msg))),
     step('done', 'XADD chat:messages', `entry ${msg.streamId}`),
     status === 'queued'
       ? step('active', 'consumer group', 'waiting to be read by a consumer')
@@ -675,6 +1000,14 @@ function renderInspector() {
     latency.append('This tab saw it stored ', el('b', '', `${rec.ms} ms`), ' after sending.');
     panel.appendChild(latency);
   }
+  if (status === 'failed' && msg.userId === state.userId && isMember()) {
+    const actions = el('div', 'insp-actions');
+    const retry = el('button', 'retry', 'Send again');
+    retry.type = 'button';
+    retry.addEventListener('click', () => retryMessage(msg.streamId));
+    actions.append(retry);
+    panel.appendChild(actions);
+  }
 
   const verify = el('div', 'verify');
   const btn = el('button', '');
@@ -682,6 +1015,7 @@ function renderInspector() {
   btn.append('Verify with ', el('code', '', 'GET /api/messages/:streamId'));
   const out = el('pre');
   out.hidden = true;
+  out.setAttribute('aria-live', 'polite');
   btn.addEventListener('click', () => verifyMessage(msg.streamId, out, btn));
   verify.append(btn, out);
   panel.appendChild(verify);
@@ -689,6 +1023,7 @@ function renderInspector() {
 
 async function verifyMessage(streamId, out, btn) {
   btn.disabled = true;
+  btn.setAttribute('aria-busy', 'true');
   try {
     const res = await fetch(`/api/messages/${streamId}`);
     const json = await res.json().catch(() => ({}));
@@ -698,12 +1033,13 @@ async function verifyMessage(streamId, out, btn) {
       document.createTextNode(JSON.stringify(body, null, 2))
     );
     out.hidden = false;
-    log('api', [`GET /api/messages/`, { b: streamId }, ` → ${res.status} ${body.status || ''}`]);
+    log('api', ['GET /api/messages/', { b: streamId }, ` → ${res.status} ${body.status || ''}`]);
     if (res.status === 200 && body.status === 'stored') showStoredMessage(body.message, 'poll');
   } catch (err) {
-    toast(err.message, 'error');
+    toast(`Could not reach the API: ${err.message}`, 'error');
   } finally {
     btn.disabled = false;
+    btn.removeAttribute('aria-busy');
   }
 }
 
@@ -771,6 +1107,21 @@ async function checkQueuedMessages() {
 
 // ---------- composer ----------
 const input = $('message-input');
+const draftKey = (roomId) => `chat.draft.${roomId}`;
+
+function saveDraft() {
+  if (state.room) store.set('sessionStorage', draftKey(state.room.id), input.value);
+}
+function restoreDraft() {
+  input.value = (state.room && store.get('sessionStorage', draftKey(state.room.id))) || '';
+  resizeInput();
+}
+
+function updateSendState() {
+  const btn = $('send-btn');
+  btn.disabled = state.sending || !input.value.trim() || !navigator.onLine;
+  btn.setAttribute('aria-label', state.sending ? 'Sending…' : 'Send message');
+}
 
 function resizeInput() {
   input.style.height = 'auto';
@@ -779,21 +1130,34 @@ function resizeInput() {
   const count = $('char-count');
   count.textContent = len > 800 ? `${len} / 1000` : '';
   count.classList.toggle('limit', len >= 1000);
+  updateSendState();
 }
-input.addEventListener('input', resizeInput);
+input.addEventListener('input', () => { resizeInput(); saveDraft(); });
 input.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey) {
+  // On touch keyboards Enter adds a line; the arrow button sends.
+  if (e.key === 'Enter' && !e.shiftKey && !coarsePointer) {
     e.preventDefault();
     $('composer').requestSubmit();
   }
 });
 
-$('composer').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const content = input.value;
-  if (!content.trim()) return toast('Message cannot be empty', 'error');
-  if (state.sending) return; // Enter pressed twice: send the message only once
+function renderComposerHint() {
+  const hint = $('composer-hint');
+  hint.replaceChildren();
+  if (coarsePointer) {
+    hint.textContent = 'Tap the arrow to send · tap a message to inspect it';
+    return;
+  }
+  hint.append(kbd('Enter'), ' send · ', kbd('Shift+Enter'), ' new line · ', kbd('/'), ' focus · click a message to inspect it');
+}
+
+// Publishes one message. Returns true when the API accepted it (202).
+async function sendMessage(content) {
+  if (!state.room || !isMember() || state.sending) return false;
   state.sending = true;
+  const btn = $('send-btn');
+  btn.setAttribute('aria-busy', 'true');
+  updateSendState();
   const roomId = state.room.id;
   const startedAt = performance.now();
   try {
@@ -804,16 +1168,56 @@ $('composer').addEventListener('submit', async (e) => {
     if (state.room && state.room.id === roomId && !state.recs.has(queued.streamId)) {
       addRecord({ msg: queued, status: 'queued', startedAt });
     }
-    // Clear the input only if it still holds the text that was sent in the same room.
-    if (state.room && state.room.id === roomId && input.value === content) {
-      input.value = '';
-      resizeInput();
-    }
     setTimeout(refreshStreamInfo, 600);
+    return true;
   } catch (err) {
-    toast(err.message, 'error');
+    toast(`Not sent: ${err.message}`, 'error', { label: 'Try again', run: () => sendMessage(content) });
+    return false;
   } finally {
     state.sending = false;
+    btn.removeAttribute('aria-busy');
+    updateSendState();
+  }
+}
+
+$('composer').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const content = input.value;
+  if (!content.trim() || state.sending) return;
+  const roomId = state.room.id;
+  const sent = await sendMessage(content);
+  // Clear the input only if it still holds the text that was sent in the same room;
+  // a new text typed while the request was on its way is kept.
+  if (sent && state.room && state.room.id === roomId && input.value === content) {
+    input.value = '';
+    resizeInput();
+    saveDraft();
+  }
+});
+
+// ---------- keyboard shortcuts ----------
+document.addEventListener('keydown', (e) => {
+  if (document.querySelector('dialog[open]')) return; // dialogs handle their own keys
+  const typing = e.target.closest('input, textarea, select, [contenteditable="true"]');
+  if (e.key === '/' && !typing && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    e.preventDefault();
+    if (!$('composer').hidden) input.focus();
+    else if (!$('join-bar').hidden) $('join-btn').focus();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (document.body.classList.contains('sheet-open')) closeSheet();
+    else if (state.selected) {
+      const sid = state.selected;
+      selectMessage(null);
+      const row = document.querySelector(`.m[data-sid="${sid}"]`);
+      if (row) row.focus();
+    } else if (typing === input) input.blur();
+    return;
+  }
+  if (e.altKey && (e.key === 'ArrowUp' || e.key === 'ArrowDown')) {
+    e.preventDefault();
+    switchRoomBy(e.key === 'ArrowDown' ? 1 : -1);
   }
 });
 
@@ -821,7 +1225,9 @@ $('composer').addEventListener('submit', async (e) => {
 (async function init() {
   resetLog();
   renderInspector();
+  renderComposerHint();
   setSse('idle');
+  updateBanner();
   refreshHealth();
   setInterval(refreshHealth, 15000);
   setInterval(refreshStreamInfo, 5000);
@@ -836,6 +1242,6 @@ $('composer').addEventListener('submit', async (e) => {
     if (first) await openRoom(first.id);
     else renderRoomBar();
   } catch (err) {
-    toast(`Could not load data: ${err.message}`, 'error');
+    toast(`Could not load data: ${err.message}`, 'error', { label: 'Reload', run: () => location.reload() });
   }
 })();

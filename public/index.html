@@ -10,6 +10,7 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <a class="skip" href="#feed">Skip to messages</a>
   <!-- ============ top bar: project, rooms, health, identity ============ -->
   <header class="top">
     <div class="brand">
@@ -87,10 +88,22 @@
           <span class="avatars" id="room-avatars" aria-hidden="true"></span>
           <span class="muted" id="room-members"></span>
           <button class="text-btn" id="leave-btn" type="button" hidden>Leave room</button>
+          <button class="text-btn details-btn" id="details-btn" type="button" aria-controls="side" aria-expanded="false">Details</button>
         </div>
       </header>
 
-      <ol class="feed" id="feed" aria-live="polite" aria-label="Messages"></ol>
+      <div class="banner" id="banner" role="status" hidden>
+        <span class="banner-dot" aria-hidden="true"></span>
+        <span id="banner-text"></span>
+        <button class="text-btn" id="banner-action" type="button" hidden></button>
+      </div>
+
+      <ol class="feed" id="feed" aria-live="polite" aria-label="Messages" tabindex="-1"></ol>
+
+      <button class="jump" id="jump-btn" type="button" hidden>
+        <span id="jump-text">New messages</span>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 3v10M4 9l4 4 4-4"/></svg>
+      </button>
 
       <div class="join-bar" id="join-bar" hidden>
         <p id="join-text"></p>
@@ -105,10 +118,16 @@
           <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 8h11M9 4l4 4-4 4"/></svg>
         </button>
       </form>
-      <p class="composer-hint" id="composer-hint" hidden>Enter sends · Shift+Enter adds a line · click a message to inspect it</p>
+      <p class="composer-hint" id="composer-hint" hidden></p>
     </section>
 
-    <aside class="side" aria-label="Details">
+    <aside class="side" id="side" aria-label="Details">
+      <div class="side-handle">
+        <span class="side-title">Details</span>
+        <button class="icon-btn" id="side-close" type="button" aria-label="Close details">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+        </button>
+      </div>
       <div class="side-tabs" role="tablist" aria-label="Side panel">
         <button role="tab" id="tab-inspect" aria-controls="panel-inspect" aria-selected="true" type="button">Inspector</button>
         <button role="tab" id="tab-log" aria-controls="panel-log" aria-selected="false" type="button" tabindex="-1">Event log <span class="tab-count" id="log-count"></span></button>
@@ -134,10 +153,13 @@
     <details class="who-new">
       <summary>Register a new user</summary>
       <form id="register-form" class="fields" novalidate>
-        <label for="reg-username">Username <span class="muted">3–30 letters, digits or _</span></label>
-        <input id="reg-username" autocomplete="off" required>
+        <label for="reg-username">Username</label>
+        <input id="reg-username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="30"
+          required aria-describedby="reg-username-hint">
+        <p class="hint" id="reg-username-hint" data-hint="3–30 characters: letters, digits or _">3–30 characters: letters, digits or _</p>
         <label for="reg-display">Display name</label>
-        <input id="reg-display" autocomplete="off" required>
+        <input id="reg-display" autocomplete="name" maxlength="50" required aria-describedby="reg-display-hint">
+        <p class="hint" id="reg-display-hint" data-hint="How others see you, up to 50 characters">How others see you, up to 50 characters</p>
         <p class="field-error" id="register-error" role="alert" hidden></p>
         <button type="submit">Register and continue</button>
       </form>
@@ -150,16 +172,18 @@
     <h2 id="room-dialog-title">New room</h2>
     <p class="muted">You become its first member.</p>
     <form id="room-form" class="fields" novalidate>
-      <label for="room-name">Name <span class="muted">3–50 characters, unique</span></label>
-      <input id="room-name" autocomplete="off" required>
+      <label for="room-name">Name</label>
+      <input id="room-name" autocomplete="off" maxlength="50" required aria-describedby="room-name-hint">
+      <p class="hint" id="room-name-hint" data-hint="3–50 characters, not used by another room">3–50 characters, not used by another room</p>
       <label for="room-desc-input">Description <span class="muted">optional</span></label>
-      <input id="room-desc-input" autocomplete="off">
+      <input id="room-desc-input" autocomplete="off" maxlength="200" aria-describedby="room-desc-hint">
+      <p class="hint" id="room-desc-hint" data-hint="Up to 200 characters">Up to 200 characters</p>
       <p class="field-error" id="room-error" role="alert" hidden></p>
       <button type="submit">Create room</button>
     </form>
   </dialog>
 
-  <div id="toasts" class="toasts" role="status"></div>
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
 </html>
