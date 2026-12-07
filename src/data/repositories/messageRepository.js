@@ -4,14 +4,16 @@
 const { Op } = require('sequelize');
 const { Message, User } = require('../models');
 
-const AUTHOR = { model: User, as: 'author', attributes: ['id', 'username', 'displayName'] };
+// Include options are built fresh for every query: Sequelize changes the
+// objects it receives, so one object must not be used twice in the same tree.
+const author = () => ({ model: User, as: 'author', attributes: ['id', 'username', 'displayName'] });
 // The message being answered, with its author, so the UI can show a short quote.
-const REPLY_TO = {
+const replyTo = () => ({
   model: Message,
   as: 'replyTo',
   attributes: ['id', 'userId', 'content', 'streamId'],
-  include: [AUTHOR],
-};
+  include: [author()],
+});
 
 // Saves a message coming from the Redis Stream.
 // findOrCreate on the unique streamId makes the operation idempotent:
@@ -32,7 +34,7 @@ async function listMessages(roomId, { limit = 50, before } = {}) {
 
   const rows = await Message.findAll({
     where,
-    include: [AUTHOR, REPLY_TO],
+    include: [author(), replyTo()],
     order: [['id', 'DESC']],
     limit,
   });
@@ -42,7 +44,7 @@ async function listMessages(roomId, { limit = 50, before } = {}) {
 async function findMessageByStreamId(streamId) {
   const message = await Message.findOne({
     where: { streamId },
-    include: [AUTHOR, REPLY_TO],
+    include: [author(), replyTo()],
   });
   return message ? message.toJSON() : null;
 }
