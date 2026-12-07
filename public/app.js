@@ -2,6 +2,8 @@
 
 // User interface - plain JavaScript. It uses the REST API for every action and
 // Server-Sent Events (GET /api/rooms/:id/events) for live updates of the open room.
+// Every message shows its trip through the system:
+//   XADD (POST -> 202, Redis Stream) -> consumer group -> PostgreSQL (stored)
 const state = {
   users: [],
   rooms: [],
@@ -14,9 +16,17 @@ const state = {
   roomToken: 0, // increases when another room is shown; late answers for an older room are ignored
   sending: false, // a message is being sent
   shownStreamIds: new Set(),
+  inflight: new Map(), // streamId -> { msg, startedAt } for messages this tab sent and is waiting for
 };
 
 const $ = (id) => document.getElementById(id);
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
 
 // ---------- helpers ----------
 async function api(method, url, body) {
@@ -36,11 +46,9 @@ async function api(method, url, body) {
 }
 
 function toast(text, type = 'info') {
-  const el = document.createElement('div');
-  el.className = `toast ${type}`;
-  el.textContent = text;
-  $('toasts').appendChild(el);
-  setTimeout(() => el.remove(), 5000);
+  const node = el('div', `toast ${type}`, text);
+  $('toasts').appendChild(node);
+  setTimeout(() => node.remove(), 5000);
 }
 
 function save(key, value) {
@@ -54,32 +62,76 @@ function formatTime(iso) {
   return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function clock() {
+  return new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+}
+
 function isMember() {
   return Boolean(state.room && state.userId && state.room.members.some((m) => m.id === state.userId));
 }
 
-// ---------- health and stream monitor ----------
+function userById(id) {
+  return state.users.find((u) => u.id === id) || null;
+}
+
+// ---------- event log (what this tab sent and received) ----------
+// parts: strings, or { b: 'text' } for an emphasised part (ids, names).
+function log(tag, parts) {
+  const list = $('log');
+  const idle = list.querySelector('.idle');
+  if (idle) idle.remove();
+  const li = el('li');
+  li.dataset.tag = tag;
+  const txt = el('span', 'txt');
+  for (const part of [].concat(parts)) {
+    txt.append(typeof part === 'string' ? document.createTextNode(part) : el('b', '', part.b));
+  }
+  li.append(el('span', 't', clock()), el('span', 'tag', tag), txt);
+  list.appendChild(li);
+  while (list.children.length > 80) list.firstElementChild.remove();
+  list.scrollTop = list.scrollHeight;
+}
+
+function resetLog() {
+  $('log').replaceChildren(el('li', 'idle', 'Send a message to see XADD → consumer → PostgreSQL here.'));
+}
+
+$('clear-log').addEventListener('click', resetLog);
+
+// ---------- health, live connection and stream monitor ----------
 async function refreshHealth() {
   let services = { api: 'down', database: 'down', redis: 'down' };
   try {
     const res = await fetch('/api/health');
     services = (await res.json()).services;
   } catch { /* API unreachable */ }
-  document.querySelectorAll('#health .dot').forEach((dot) => {
-    dot.className = `dot ${services[dot.dataset.service] === 'up' ? 'up' : 'down'}`;
+  document.querySelectorAll('#health .svc[data-service]').forEach((item) => {
+    item.className = `svc ${services[item.dataset.service] === 'up' ? 'up' : 'down'}`;
   });
 }
 
+function setSse(mode) {
+  const item = $('sse-state');
+  item.dataset.state = mode;
+  item.querySelector('span').textContent = mode === 'polling' ? 'sse · polling' : 'sse';
+}
+
 async function refreshStreamInfo() {
+  const set = (k, v) => { document.querySelector(`.monitor [data-k="${k}"]`).textContent = v; };
   try {
     const info = await api('GET', '/api/stream/info');
-    const set = (k, v) => { document.querySelector(`#stream-info [data-k="${k}"]`).textContent = v; };
+    const group = info.consumerGroup;
+    $('stream-name').textContent = info.stream;
     set('length', info.length);
-    set('pending', info.consumerGroup ? info.consumerGroup.pending : '–');
-    set('last', info.consumerGroup ? info.consumerGroup.lastDeliveredId : '–');
+    set('pending', group ? group.pending : '–');
     set('dead', info.deadLetter.length);
-  } catch (err) {
-    document.querySelectorAll('#stream-info dd').forEach((dd) => { dd.textContent = '–'; });
+    set('consumers', group ? group.consumers : '–');
+    set('group', group ? group.name : '–');
+    set('last', group ? group.lastDeliveredId : '–');
+    document.querySelector('[data-metric="pending"]').classList.toggle('hot', Boolean(group && group.pending > 0));
+    document.querySelector('[data-metric="dead"]').classList.toggle('hot', info.deadLetter.length > 0);
+  } catch {
+    document.querySelectorAll('.monitor [data-k]').forEach((dd) => { dd.textContent = '–'; });
   }
 }
 
@@ -89,9 +141,8 @@ async function loadUsers() {
   const select = $('user-select');
   select.length = 1;
   for (const u of state.users) {
-    const opt = document.createElement('option');
+    const opt = el('option', '', `${u.displayName} (@${u.username})`);
     opt.value = u.id;
-    opt.textContent = `${u.displayName} (@${u.username})`;
     select.appendChild(opt);
   }
   const saved = Number(load('chat.userId'));
@@ -120,6 +171,7 @@ $('register-form').addEventListener('submit', async (e) => {
     $('user-select').dispatchEvent(new Event('change'));
     e.target.reset();
     $('register').open = false;
+    log('info', ['user created ', { b: `@${user.username}` }]);
     toast(`Welcome, ${user.displayName}!`, 'success');
   } catch (err) {
     toast(err.message, 'error');
@@ -131,20 +183,16 @@ async function loadRooms() {
   state.rooms = await api('GET', '/api/rooms');
   const list = $('room-list');
   list.replaceChildren();
-  if (!state.rooms.length) {
-    const li = document.createElement('li');
-    li.textContent = 'No rooms yet';
-    list.appendChild(li);
-  }
+  $('room-count').textContent = state.rooms.length || '';
+  if (!state.rooms.length) list.appendChild(el('li', 'none', 'No rooms yet'));
   for (const room of state.rooms) {
-    const li = document.createElement('li');
+    const li = el('li');
     li.dataset.id = room.id;
     if (state.room && state.room.id === room.id) li.classList.add('active');
-    const name = document.createElement('span');
-    name.textContent = `# ${room.name}`;
-    const count = document.createElement('span');
-    count.className = 'count';
-    count.textContent = `${room.memberCount} member${room.memberCount === 1 ? '' : 's'}`;
+    const name = el('span', 'room-name');
+    name.append(el('span', 'hash', '#'), document.createTextNode(room.name));
+    const count = el('span', 'count', String(room.memberCount));
+    count.title = `${room.memberCount} member${room.memberCount === 1 ? '' : 's'}`;
     li.append(name, count);
     li.addEventListener('click', () => openRoom(room.id));
     list.appendChild(li);
@@ -166,6 +214,7 @@ $('room-form').addEventListener('submit', async (e) => {
     e.target.reset();
     await loadRooms();
     await openRoom(room.id);
+    log('info', ['room created ', { b: `#${room.name}` }]);
     toast(`Room #${room.name} created`, 'success');
   } catch (err) {
     toast(err.message, 'error');
@@ -201,16 +250,21 @@ async function openRoom(roomId) {
 
 function renderRoomHeader() {
   const room = state.room;
-  $('room-title').textContent = room ? `# ${room.name}` : 'Select a room';
+  const title = $('room-title');
+  title.replaceChildren();
+  if (room) title.append(el('span', 'hash', '#'), document.createTextNode(room.name));
+  else title.textContent = 'Select a room';
   $('room-desc-text').textContent = room ? room.description || 'No description' : 'Choose a user and a room on the left.';
-  $('members').textContent = room ? `Members: ${room.members.map((m) => m.displayName).join(', ')}` : '';
+  $('members').textContent = room
+    ? `${room.members.length} member${room.members.length === 1 ? '' : 's'} · ${room.members.map((m) => m.displayName).join(', ')}`
+    : '';
   const member = isMember();
   $('join-btn').hidden = !room || !state.userId || member;
   $('leave-btn').hidden = !room || !member;
   $('message-input').disabled = !member;
   $('send-btn').disabled = !member;
   $('message-input').placeholder = member
-    ? 'Write a message… (Enter to send, Shift+Enter for a new line)'
+    ? `Message #${room.name}`
     : state.userId ? 'Join the room to write messages' : 'Select a user first';
 }
 
@@ -224,6 +278,7 @@ $('join-btn').addEventListener('click', async () => {
     if (token !== state.roomToken) return; // the user opened another room meanwhile
     state.room = room;
     renderRoomHeader();
+    log('info', ['joined ', { b: `#${room.name}` }]);
     toast(`You joined #${state.room.name}`, 'success');
   } catch (err) {
     toast(err.message, 'error');
@@ -240,6 +295,7 @@ $('leave-btn').addEventListener('click', async () => {
     if (token !== state.roomToken) return; // the user opened another room meanwhile
     state.room = room;
     renderRoomHeader();
+    log('info', ['left ', { b: `#${room.name}` }]);
     toast('You left the room');
   } catch (err) {
     toast(err.message, 'error');
@@ -247,32 +303,52 @@ $('leave-btn').addEventListener('click', async () => {
 });
 
 // ---------- messages ----------
-function messageElement(msg, { queued = false, failed = null } = {}) {
-  const li = document.createElement('li');
-  li.className = 'msg';
+// The trace line under a message.
+//   queued : XADD done, waiting for the consumer group
+//   stored : all steps done (full trace for this tab's own messages, short form for history)
+//   failed : the entry ended in the dead-letter stream
+function traceElement(msg, { queued, failed, full, ms }) {
+  const trace = el('div', 'trace');
+  trace.setAttribute('aria-label', failed ? 'not stored' : queued ? 'queued in Redis Stream' : 'stored');
+
+  if (!queued && !failed && !full) {
+    trace.classList.add('compact');
+    trace.append(el('span', 'step done', 'stored'), el('span', 'sid', msg.streamId));
+    return trace;
+  }
+
+  const consumer = failed ? 'fail' : queued ? 'active' : 'done';
+  const pg = failed ? 'fail' : queued ? '' : 'done';
+  trace.append(
+    el('span', 'step done', 'XADD'),
+    el('span', 'wire done'),
+    el('span', `step ${consumer}`, failed ? 'consumer ✕' : 'consumer group'),
+    el('span', `wire ${pg === 'done' ? 'done' : ''}`),
+    el('span', `step ${pg}`, failed ? 'dead-letter' : 'PostgreSQL'),
+    el('span', 'sid', msg.streamId)
+  );
+  if (ms !== undefined) trace.append(el('span', 'ms', `${ms} ms`));
+  if (failed) trace.append(el('span', 'reason', failed));
+  return trace;
+}
+
+function messageElement(msg, { queued = false, failed = null, full = false, ms } = {}) {
+  const li = el('li', 'msg');
   li.dataset.streamId = msg.streamId;
   li.dataset.userId = msg.userId;
   if (msg.userId === state.userId) li.classList.add('mine');
   if (queued) li.classList.add('queued');
   if (failed) li.classList.add('failed');
 
-  const meta = document.createElement('div');
-  meta.className = 'meta';
-  const author = document.createElement('span');
-  author.className = 'author';
-  author.textContent = msg.author ? msg.author.displayName : 'You';
-  const time = document.createElement('span');
-  time.textContent = formatTime(msg.sentAt || msg.createdAt);
-  const stateEl = document.createElement('span');
-  stateEl.className = 'state';
-  stateEl.textContent = failed ? `✕ not stored: ${failed}` : queued ? '⏳ queued in Redis Stream' : '✓ stored';
-  meta.append(author, time, stateEl);
+  const author = msg.author || userById(msg.userId);
+  const time = el('time', '', formatTime(msg.sentAt || msg.createdAt));
+  time.dateTime = msg.sentAt || msg.createdAt;
 
-  const body = document.createElement('div');
-  body.className = 'body';
-  body.textContent = msg.content;
+  const head = el('div', 'msg-head');
+  head.append(el('span', 'author', author ? author.displayName : 'You'));
+  if (author && author.username) head.append(el('span', 'handle', `@${author.username}`));
 
-  li.append(meta, body);
+  li.append(time, head, el('div', 'body', msg.content), traceElement(msg, { queued, failed, full, ms }));
   return li;
 }
 
@@ -285,14 +361,18 @@ function scrollToBottom() {
   list.scrollTop = list.scrollHeight;
 }
 
+function removeEmpty() {
+  const empty = document.querySelector('#messages .empty');
+  if (empty) empty.remove();
+}
+
 function renderMessages(messages) {
   const list = $('messages');
   list.replaceChildren();
   state.shownStreamIds.clear();
   if (!messages.length) {
-    const empty = document.createElement('li');
-    empty.className = 'empty';
-    empty.textContent = 'No messages yet. Say hello!';
+    const empty = el('li', 'empty');
+    empty.append('No messages yet. The first one goes through ', el('code', '', 'XADD'), ' like every other.');
     list.appendChild(empty);
   }
   for (const msg of messages) {
@@ -302,35 +382,62 @@ function renderMessages(messages) {
   scrollToBottom();
 }
 
-// Adds a stored message, or turns the matching "queued" bubble into "stored".
-function showStoredMessage(msg) {
+// Adds a stored message, or turns the matching "queued" message into "stored".
+// source: 'sse' (pushed by the server), 'poll' (status check / gap fill) or 'sync'.
+function showStoredMessage(msg, source = 'sync') {
   if (!state.room || msg.roomId !== state.room.id) return;
   const existing = document.querySelector(`.msg[data-stream-id="${msg.streamId}"]`);
+  const flight = state.inflight.get(msg.streamId);
+  let added = false;
+
   if (existing) {
-    existing.replaceWith(messageElement(msg));
+    if (existing.classList.contains('queued')) {
+      const ms = flight ? Math.round(performance.now() - flight.startedAt) : undefined;
+      const node = messageElement(msg, { full: true, ms });
+      node.classList.add('arrived');
+      existing.replaceWith(node);
+      added = true;
+    }
   } else if (!state.shownStreamIds.has(msg.streamId)) {
-    const empty = document.querySelector('#messages .empty');
-    if (empty) empty.remove();
-    $('messages').appendChild(messageElement(msg));
+    removeEmpty();
+    const node = messageElement(msg);
+    if (source !== 'sync') node.classList.add('arrived');
+    $('messages').appendChild(node);
+    added = true;
   }
+  state.inflight.delete(msg.streamId);
   state.shownStreamIds.add(msg.streamId);
-  scrollToBottom();
+
+  if (added && source !== 'sync') {
+    const who = msg.author ? `@${msg.author.username}` : `user ${msg.userId}`;
+    log(source, ['stored ', { b: msg.streamId }, ` · ${who}`]);
+  }
+  if (added) scrollToBottom();
 }
 
-// Marks a queued bubble as failed (the entry ended in the dead-letter stream).
+// Marks a queued message as failed (the entry ended in the dead-letter stream).
 function showFailedMessage(streamId, reason) {
   const existing = document.querySelector(`.msg[data-stream-id="${streamId}"]`);
   if (!existing || !existing.classList.contains('queued')) return;
-  const msg = { streamId, userId: Number(existing.dataset.userId), content: existing.querySelector('.body').textContent, sentAt: new Date().toISOString() };
+  const flight = state.inflight.get(streamId);
+  const msg = flight ? flight.msg : {
+    streamId,
+    userId: Number(existing.dataset.userId),
+    content: existing.querySelector('.body').textContent,
+    sentAt: new Date().toISOString(),
+  };
   existing.replaceWith(messageElement(msg, { failed: reason || 'processing failed' }));
+  state.inflight.delete(streamId);
+  log('fail', ['dead-letter ', { b: streamId }, ` · ${reason || 'processing failed'}`]);
+  refreshStreamInfo();
 }
 
 // Reads the latest stored messages and adds the ones that are not shown yet
 // (used after (re)connecting and while polling, so no stored message is skipped).
-async function syncLatest(roomId, token) {
+async function syncLatest(roomId, token, source = 'sync') {
   const latest = await api('GET', `/api/rooms/${roomId}/messages?limit=100`).catch(() => []);
   if (token !== state.roomToken) return;
-  latest.forEach(showStoredMessage);
+  latest.forEach((msg) => showStoredMessage(msg, source));
 }
 
 function closeSubscription() {
@@ -338,6 +445,7 @@ function closeSubscription() {
   state.events = null;
   clearInterval(state.pollTimer);
   state.pollTimer = null;
+  setSse('idle');
 }
 
 // Server-Sent Events: the server pushes every message as soon as the Redis Stream
@@ -345,33 +453,42 @@ function closeSubscription() {
 // history is read again to fill any gap. If SSE fails we fall back to polling.
 function subscribe(roomId, token) {
   closeSubscription();
+  const roomName = state.room ? state.room.name : roomId;
   const events = new EventSource(`/api/rooms/${roomId}/events`);
   state.events = events;
-  events.addEventListener('message', (e) => showStoredMessage(JSON.parse(e.data)));
+  events.addEventListener('message', (e) => {
+    showStoredMessage(JSON.parse(e.data), 'sse');
+    refreshStreamInfo();
+  });
   events.addEventListener('failed', (e) => {
     const data = JSON.parse(e.data);
     showFailedMessage(data.streamId, data.error);
   });
   events.addEventListener('ready', () => {
+    if (token !== state.roomToken) return;
     clearInterval(state.pollTimer);
     state.pollTimer = null;
+    setSse('live');
+    log('sse', ['connected · ', { b: `#${roomName}` }]);
     syncLatest(roomId, token);
   });
   events.onerror = () => {
     if (token !== state.roomToken || state.pollTimer) return;
-    state.pollTimer = setInterval(() => syncLatest(roomId, token), 4000);
+    setSse('polling');
+    log('err', ['live connection lost · polling every 4 s']);
+    state.pollTimer = setInterval(() => syncLatest(roomId, token, 'poll'), 4000);
   };
 }
 
 // Safety net for this tab's own queued messages: asks GET /api/messages/:streamId
-// until the message is stored or has failed, so a bubble never stays "queued".
+// until the message is stored or has failed, so a message never stays "queued".
 async function checkQueuedMessages() {
   const queued = document.querySelectorAll('.msg.queued');
   for (const li of queued) {
     try {
       const res = await fetch(`/api/messages/${li.dataset.streamId}`);
       const json = await res.json().catch(() => ({}));
-      if (res.status === 200 && json.data.status === 'stored') showStoredMessage(json.data.message);
+      if (res.status === 200 && json.data.status === 'stored') showStoredMessage(json.data.message, 'poll');
       else if (res.status === 200 && json.data.status === 'failed') showFailedMessage(li.dataset.streamId, json.data.error);
       else if (res.status === 404) showFailedMessage(li.dataset.streamId, 'message not found');
     } catch { /* network problem: try again on the next tick */ }
@@ -396,13 +513,15 @@ $('message-form').addEventListener('submit', async (e) => {
   if (state.sending) return; // Enter pressed twice: send the message only once
   state.sending = true;
   const roomId = state.room.id;
+  const startedAt = performance.now();
   try {
     const queued = await api('POST', `/api/rooms/${roomId}/messages`, { userId: state.userId, content });
+    log('xadd', ['202 Accepted · ', { b: queued.streamId }]);
     // Show the message right away as "queued"; SSE replaces it once it is stored.
-    // If the user switched rooms meanwhile, the bubble belongs to the other room.
+    // If the user switched rooms meanwhile, the message belongs to the other room.
     if (state.room && state.room.id === roomId && !state.shownStreamIds.has(queued.streamId)) {
-      const empty = document.querySelector('#messages .empty');
-      if (empty) empty.remove();
+      state.inflight.set(queued.streamId, { msg: queued, startedAt });
+      removeEmpty();
       $('messages').appendChild(messageElement(queued, { queued: true }));
       scrollToBottom();
     }
@@ -422,6 +541,7 @@ $('message-form').addEventListener('submit', async (e) => {
 
 // ---------- start ----------
 (async function init() {
+  resetLog();
   refreshHealth();
   setInterval(refreshHealth, 15000);
   setInterval(refreshStreamInfo, 5000); // the stream monitor refreshes every 5 seconds

@@ -7,91 +7,104 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
-  <header class="topbar">
-    <div class="brand">
-      <span class="logo" aria-hidden="true">💬</span>
-      <div>
-        <h1>Live Chat</h1>
-        <p class="subtitle">SENG315 &amp; SENG451 · Homework II · Group 10</p>
-      </div>
+  <header class="bar">
+    <div class="bar-id">
+      <span class="bar-name">live-chat</span>
+      <span class="bar-sep">/</span>
+      <span class="bar-group">group-10</span>
+      <span class="bar-course">SENG315 &amp; SENG451 · Homework II</span>
     </div>
-    <div class="health" id="health" title="Service status">
-      <span class="dot" data-service="api"></span>API
-      <span class="dot" data-service="database"></span>PostgreSQL
-      <span class="dot" data-service="redis"></span>Redis
-    </div>
+    <ul class="bar-status" id="health" aria-label="Service status">
+      <li class="svc" data-service="api"><i aria-hidden="true"></i>api</li>
+      <li class="svc" data-service="database"><i aria-hidden="true"></i>postgres</li>
+      <li class="svc" data-service="redis"><i aria-hidden="true"></i>redis</li>
+      <li class="svc" id="sse-state" data-state="idle" title="Live connection of the open room (Server-Sent Events)"><i aria-hidden="true"></i><span>sse</span></li>
+    </ul>
   </header>
 
-  <main class="layout">
-    <aside class="sidebar">
-      <section class="card" id="user-card">
-        <h2>1 · Who are you?</h2>
-        <label for="user-select">Existing user</label>
+  <main class="grid">
+    <aside class="rail">
+      <section class="block">
+        <h2 class="label"><label for="user-select">identity</label></h2>
         <select id="user-select"><option value="">Select a user…</option></select>
-        <details id="register">
-          <summary>New user</summary>
-          <form id="register-form" novalidate>
-            <input id="reg-username" placeholder="username (letters, digits, _)" autocomplete="off">
-            <input id="reg-display" placeholder="Display name" autocomplete="off">
+        <details id="register" class="fold">
+          <summary>new user</summary>
+          <form id="register-form" class="stack" novalidate>
+            <input id="reg-username" placeholder="username (letters, digits, _)" autocomplete="off" aria-label="Username">
+            <input id="reg-display" placeholder="Display name" autocomplete="off" aria-label="Display name">
             <button type="submit">Register</button>
           </form>
         </details>
       </section>
 
-      <section class="card">
-        <div class="card-head">
-          <h2>2 · Rooms</h2>
-          <button class="link" id="refresh-rooms" type="button">Refresh</button>
+      <section class="block block-rooms">
+        <div class="block-head">
+          <h2 class="label">rooms <span id="room-count" class="label-count"></span></h2>
+          <button class="ghost" id="refresh-rooms" type="button">refresh</button>
         </div>
-        <ul id="room-list" class="room-list"></ul>
-        <details>
-          <summary>New room</summary>
-          <form id="room-form" novalidate>
-            <input id="room-name" placeholder="Room name" autocomplete="off">
-            <input id="room-desc" placeholder="Description (optional)" autocomplete="off">
+        <ul id="room-list" class="rooms"></ul>
+        <details class="fold">
+          <summary>new room</summary>
+          <form id="room-form" class="stack" novalidate>
+            <input id="room-name" placeholder="Room name" autocomplete="off" aria-label="Room name">
+            <input id="room-desc" placeholder="Description (optional)" autocomplete="off" aria-label="Room description">
             <button type="submit">Create room</button>
           </form>
         </details>
       </section>
-
-      <section class="card monitor">
-        <div class="card-head">
-          <h2>Redis Stream monitor</h2>
-          <button class="link" id="refresh-stream" type="button">Refresh</button>
-        </div>
-        <dl id="stream-info">
-          <dt>Stream entries</dt><dd data-k="length">–</dd>
-          <dt>Pending (not ACKed)</dt><dd data-k="pending">–</dd>
-          <dt>Last delivered id</dt><dd data-k="last">–</dd>
-          <dt>Dead-letter entries</dt><dd data-k="dead">–</dd>
-        </dl>
-      </section>
     </aside>
 
-    <section class="chat card" id="chat">
-      <div class="chat-head">
-        <div>
-          <h2 id="room-title">Select a room</h2>
+    <section class="room" id="chat" aria-labelledby="room-title">
+      <header class="room-head">
+        <div class="room-id">
+          <h1 id="room-title">Select a room</h1>
           <p id="room-desc-text" class="muted">Choose a user and a room on the left.</p>
         </div>
-        <div class="chat-actions">
+        <div class="room-actions">
           <span id="members" class="muted"></span>
           <button id="join-btn" type="button" hidden>Join room</button>
-          <button id="leave-btn" class="secondary" type="button" hidden>Leave</button>
+          <button id="leave-btn" class="ghost" type="button" hidden>Leave</button>
         </div>
-      </div>
+      </header>
 
-      <ol id="messages" class="messages" aria-live="polite"></ol>
+      <ol id="messages" class="timeline" aria-live="polite"></ol>
 
       <form id="message-form" class="composer" novalidate>
-        <textarea id="message-input" rows="2" maxlength="1000"
-          placeholder="Write a message… (Enter to send, Shift+Enter for a new line)" disabled></textarea>
-        <div class="composer-side">
-          <span id="char-count" class="muted">0 / 1000</span>
+        <textarea id="message-input" rows="2" maxlength="1000" aria-label="Message"
+          placeholder="Write a message…" disabled></textarea>
+        <div class="composer-foot">
+          <span class="hint">Enter to send · Shift+Enter for a new line</span>
+          <span id="char-count" class="count">0 / 1000</span>
           <button type="submit" id="send-btn" disabled>Send</button>
         </div>
       </form>
     </section>
+
+    <aside class="monitor" aria-label="Redis Stream monitor">
+      <div class="block-head">
+        <h2 class="label">redis stream</h2>
+        <button class="ghost" id="refresh-stream" type="button">refresh</button>
+      </div>
+      <p class="stream-name" id="stream-name">–</p>
+
+      <dl id="stream-info" class="metrics">
+        <div class="metric"><dt>entries</dt><dd data-k="length">–</dd></div>
+        <div class="metric" data-metric="pending"><dt>pending</dt><dd data-k="pending">–</dd></div>
+        <div class="metric" data-metric="dead"><dt>dead-letter</dt><dd data-k="dead">–</dd></div>
+        <div class="metric"><dt>consumers</dt><dd data-k="consumers">–</dd></div>
+      </dl>
+
+      <dl class="kv">
+        <dt>group</dt><dd data-k="group">–</dd>
+        <dt>last delivered</dt><dd data-k="last">–</dd>
+      </dl>
+
+      <div class="block-head log-head">
+        <h2 class="label">event log <span class="label-note">this tab</span></h2>
+        <button class="ghost" id="clear-log" type="button">clear</button>
+      </div>
+      <ol id="log" class="log"></ol>
+    </aside>
   </main>
 
   <div id="toasts" class="toasts" role="status"></div>
