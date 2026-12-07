@@ -1,0 +1,44 @@
+# Render Blueprint - creates the whole system with one click:
+#   live-chat-group10  : Node.js web service (REST API + UI + Redis Streams consumer)
+#   live-chat-redis    : Redis-compatible Key Value instance (Redis Streams)
+#   live-chat-db       : PostgreSQL database (Sequelize)
+services:
+  - type: web
+    runtime: node
+    name: live-chat-group10
+    plan: free
+    region: frankfurt
+    buildCommand: npm ci --omit=dev
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "22"
+      - key: SEED_DEMO_DATA
+        value: "true"
+      - key: DATABASE_URL
+        fromDatabase:
+          name: live-chat-db
+          property: connectionString
+      - key: REDIS_URL
+        fromService:
+          name: live-chat-redis
+          type: keyvalue
+          property: connectionString
+
+  - type: keyvalue
+    name: live-chat-redis
+    plan: free
+    region: frankfurt
+    ipAllowList: [] # only reachable from our own Render services
+    maxmemoryPolicy: noeviction # Redis never evicts keys when memory is full
+
+databases:
+  - name: live-chat-db
+    plan: free
+    region: frankfurt
+    databaseName: livechat
+    user: livechat
+    postgresMajorVersion: "16" # same major version as docker-compose.yml (Render default is newer)
