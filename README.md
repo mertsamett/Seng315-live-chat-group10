@@ -10,8 +10,8 @@ A live chat system with users, chat rooms and conversations. The system is built
 | **Messaging** | Redis Streams | Asynchronous message processing: producer (`XADD`), consumer group (`XREADGROUP`, `XACK`), retry (`XCLAIM`), dead-letter stream | Mert Samet Kurtuluş |
 | **Data** | Sequelize ORM, PostgreSQL | Models, relationships, migrations, repositories, persistence | Kağan Karkı |
 
-- **Live application:** `<RENDER_URL>` (for example `https://live-chat-group10.onrender.com`)
-- **Repository:** `<GITHUB_REPOSITORY_URL>`
+- **Live application:** https://live-chat-group10.onrender.com
+- **Repository:** https://github.com/mertsamett/Seng315-live-chat-group10
 
 ## How a message travels through the system
 
@@ -119,7 +119,7 @@ idempotent: the same entry can never be stored twice. Deleting a room cascades t
 
 ## Tests
 
-`npm test` runs 41 automated tests (Jest + Supertest) against real PostgreSQL and Redis instances.
+`npm test` runs 43 automated tests (Jest + Supertest) against real PostgreSQL and Redis instances.
 The tests use their own database (`livechat_test`) and Redis database 1 and empty them first, so never point
 `TEST_DATABASE_URL` / `TEST_REDIS_URL` at real data.
 
@@ -130,7 +130,7 @@ The tests use their own database (`livechat_test`) and Redis database 1 and empt
 - `tests/data.test.js` – 12 tests: migrations, constraints, relationships, idempotency, replies, cascade delete,
   persistence, case-insensitive room names
 
-The Postman collection (19 requests, 24 assertions) can be run with
+The Postman collection (21 requests, 27 assertions) can be run with
 `npx newman run postman/LiveChat.postman_collection.json -e postman/LiveChat-Local.postman_environment.json`
 while the application is running. Request 1 creates new names, so the collection can be run again and again.
 
